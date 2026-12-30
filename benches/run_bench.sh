@@ -4,6 +4,11 @@ set -euo pipefail
 # Reproducible apples-to-apples benchmark suite:
 #   dprx (multi-thread) vs dprx (thread-per-core) vs nginx (glibc)
 #
+# Load generator selection (LOADGEN env var):
+#   auto         -> uses `oha` if installed (default), otherwise falls back to `dprx-loadgen`
+#   oha          -> requires `oha`
+#   dprx-loadgen -> uses built-in zero-dependency Rust load generator
+#
 # CPU pinning (adjust for machines with fewer than 12 cores):
 #   cores 0-3  -> proxy under test
 #   cores 4-7  -> load generator
@@ -15,6 +20,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DURATION="${DURATION:-15}"
 WARMUP="${WARMUP:-3}"
 WORKERS="${WORKERS:-4}"
+LOADGEN="${LOADGEN:-auto}"
 PROXY_CPUS="${PROXY_CPUS:-0-3}"
 LOADGEN_CPUS="${LOADGEN_CPUS:-4-7}"
 UPSTREAM_CPUS="${UPSTREAM_CPUS:-8-11}"
@@ -26,9 +32,34 @@ LOADGEN_BIN="${ROOT_DIR}/target/release/dprx-loadgen"
 
 RESULTS_DIR="${SCRIPT_DIR}/results"
 mkdir -p "${RESULTS_DIR}"
+OUT_MD="${OUT_MD:-${RESULTS_DIR}/latest.md}"
 ulimit -n 65535 2>/dev/null || true
 
-if [[ ! -x "${DPRX_BIN}" || ! -x "${UPSTREAM_BIN}" || ! -x "${LOADGEN_BIN}" ]]; then
+case "${LOADGEN}" in
+    auto)
+        if command -v oha >/dev/null 2>&1; then
+            LOADGEN_MODE="oha"
+        else
+            LOADGEN_MODE="dprx-loadgen"
+        fi
+        ;;
+    oha)
+        if ! command -v oha >/dev/null 2>&1; then
+            echo "ERROR: LOADGEN=oha requested, but 'oha' is not installed in PATH." >&2
+            exit 1
+        fi
+        LOADGEN_MODE="oha"
+        ;;
+    dprx-loadgen)
+        LOADGEN_MODE="dprx-loadgen"
+        ;;
+    *)
+        echo "ERROR: invalid LOADGEN='${LOADGEN}' (expected: auto, oha, dprx-loadgen)." >&2
+        exit 1
+        ;;
+esac
+
+if [[ ! -x "${DPRX_BIN}" || ! -x "${UPSTREAM_BIN}" ]] || [[ "${LOADGEN_MODE}" == "dprx-loadgen" && ! -x "${LOADGEN_BIN}" ]]; then
     echo "Building release binaries..."
     (cd "${ROOT_DIR}" && cargo build --release --workspace)
 fi
@@ -45,16 +76,14 @@ elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     fi
 fi
 
-LOADGEN_MODE="dprx-loadgen"
-if command -v oha >/dev/null 2>&1; then
-    LOADGEN_MODE="oha"
-elif command -v wrk >/dev/null 2>&1; then
-    LOADGEN_MODE="wrk"
+LOADGEN_LABEL="${LOADGEN_MODE}"
+if [[ "${LOADGEN_MODE}" == "oha" ]]; then
+    LOADGEN_LABEL="$(oha --version)"
 fi
 
 echo "=== dprx Benchmark Suite ==="
 echo "Duration: ${DURATION}s (warmup: ${WARMUP}s) | Workers: ${WORKERS}"
-echo "Nginx mode: ${NGINX_MODE} | Load generator: ${LOADGEN_MODE}"
+echo "Nginx mode: ${NGINX_MODE} | Load generator: ${LOADGEN_LABEL}"
 echo "CPUs: proxy=${PROXY_CPUS}, loadgen=${LOADGEN_CPUS}, upstream=${UPSTREAM_CPUS}"
 echo
 
@@ -167,20 +196,56 @@ sample_rss_mb() {
 run_load() {
     local path="$1"
     local conns="$2"
-    local mode="$3" # keepalive | close
-    local extra=()
-    if [[ "${mode}" == "close" ]]; then
-        extra+=(--close)
-    fi
+    local mode="$3"    # keepalive | close | qps
+    local qps_val="${4:-}"
 
-    if [[ "${USE_EXTERNAL_LOADGEN:-0}" == "1" && "${LOADGEN_MODE}" == "oha" ]]; then
+    if [[ "${LOADGEN_MODE}" == "oha" ]]; then
         local oha_extra=()
         if [[ "${mode}" == "close" ]]; then
             oha_extra+=(--disable-keepalive)
+        elif [[ "${mode}" == "qps" && -n "${qps_val}" ]]; then
+            oha_extra+=(-q "${qps_val}" --latency-correction)
         fi
-        taskset -c "${LOADGEN_CPUS}" oha -c "${conns}" -z "${DURATION}s" \
-            --output-format json "${oha_extra[@]}" "${PROXY_URL}${path}"
+
+        if [[ "${WARMUP}" -gt 0 ]]; then
+            taskset -c "${LOADGEN_CPUS}" oha \
+                -c "${conns}" -z "${WARMUP}s" -w \
+                --no-tui --disable-compression --worker-threads 4 \
+                --output-format quiet \
+                "${oha_extra[@]}" "${PROXY_URL}${path}" >/dev/null 2>&1 || true
+        fi
+
+        local raw_json
+        raw_json=$(taskset -c "${LOADGEN_CPUS}" oha \
+            -c "${conns}" -z "${DURATION}s" -w \
+            --no-tui --disable-compression --worker-threads 4 \
+            --output-format json \
+            "${oha_extra[@]}" "${PROXY_URL}${path}")
+
+        python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+s = d["summary"]
+lp = d["latencyPercentiles"]
+err_dist = d.get("errorDistribution", {}) or {}
+status_dist = d.get("statusCodeDistribution", {}) or {}
+errors = sum(err_dist.values()) + sum(v for k, v in status_dist.items() if not str(k).startswith("2"))
+out = {
+    "rps": s["requestsPerSec"],
+    "mb_s": s["sizePerSec"] / (1024.0 * 1024.0),
+    "p50_ms": lp["p50"] * 1000.0,
+    "p95_ms": lp["p95"] * 1000.0,
+    "p99_ms": lp["p99"] * 1000.0,
+    "p999_ms": lp["p99.9"] * 1000.0,
+    "errors": errors,
+}
+print(json.dumps(out))
+' "${raw_json}"
     else
+        local extra=()
+        if [[ "${mode}" == "close" ]]; then
+            extra+=(--close)
+        fi
         taskset -c "${LOADGEN_CPUS}" "${LOADGEN_BIN}" \
             --url "${PROXY_URL}${path}" \
             --connections "${conns}" \
@@ -197,7 +262,7 @@ if [[ "${NGINX_MODE}" != "none" ]]; then
     TARGETS+=("nginx")
 fi
 
-# Format: name:path:conns:mode
+# Format: name:path:conns:mode[:qps]
 SCENARIOS=(
     "small-c64:/small:64:keepalive"
     "small-c256:/small:256:keepalive"
@@ -205,10 +270,12 @@ SCENARIOS=(
     "close-c128:/small:128:close"
     "lb-swrr-c256:/lb:256:keepalive"
 )
+if [[ "${LOADGEN_MODE}" == "oha" ]]; then
+    SCENARIOS+=("qps100k-c128:/small:128:qps:100000")
+fi
 
 start_upstreams
 
-OUT_MD="${RESULTS_DIR}/latest.md"
 {
     echo "| Scenario | Proxy | req/s | MB/s | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Errors | RSS |"
     echo "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
@@ -219,8 +286,8 @@ cat "${OUT_MD}"
 for target in "${TARGETS[@]}"; do
     start_proxy "${target}"
     for sc in "${SCENARIOS[@]}"; do
-        IFS=":" read -r name path conns mode <<< "${sc}"
-        json=$(run_load "${path}" "${conns}" "${mode}")
+        IFS=":" read -r name path conns mode qps_val <<< "${sc}"
+        json=$(run_load "${path}" "${conns}" "${mode}" "${qps_val:-}")
         rss=$(sample_rss_mb "${target}")
         row=$(python3 -c '
 import json, sys

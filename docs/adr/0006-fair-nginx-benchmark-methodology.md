@@ -19,10 +19,10 @@ The suite in `benches/` enforces strict apples-to-apples rules:
 2. **Matching logging and headers:** `access_log off;` in Nginx; `RUST_LOG=error` and `add_forwarded_headers = false` in `benches/dprx.toml`.
 3. **Disjoint CPU pinning via `taskset` / `--cpuset-cpus`:**
    - `0-3`: proxy under test (`worker_processes 4` / `--workers 4`).
-   - `4-7`: load generator (`benches/loadgen`, exact microsecond histogram).
+   - `4-7`: load generator (`oha` by default, including `-q` + `--latency-correction` for open-loop SLA latency without coordinated omission; `benches/loadgen` (`dprx-loadgen`) retained as a zero-dependency fallback).
    - `8-11`: synthetic Rust upstreams (`benches/upstream`, static in-memory responses).
 4. **Native networking stack:** when native `nginx` is unavailable, run `docker run --network host --ulimit nofile=65535:65535 nginx:stable` (Debian/`glibc`, never `alpine`/`musl`).
-5. **Five reproducible scenarios:** `128 B` keep-alive (`c=64` and `c=256`), `64 KB` streaming (`c=128`), ephemeral `Connection: close` (`c=128`), and 3-upstream Smooth WRR load balancing (`c=256`).
+5. **Six reproducible scenarios:** `128 B` keep-alive (`c=64` and `c=256`), `64 KB` streaming (`c=128`), ephemeral `Connection: close` (`c=128`), 3-upstream Smooth WRR load balancing (`c=256`), and open-loop fixed-rate `100,000 req/s` (`qps100k-c128`, `oha` only).
 
 ## Consequences
 

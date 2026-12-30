@@ -65,20 +65,26 @@ cargo test --workspace
 
 ## Benchmarks vs Nginx
 
-Measured on a 16-core Linux host (CPU pinning: `0-3` proxy with 4 workers, `4-7` `dprx-loadgen`, `8-11` synthetic Rust upstreams; `nginx:stable` Debian/`glibc` with `--network host`, `access_log off`, `proxy_http_version 1.1`, `keepalive 256`, `proxy_buffering off`; `10s` duration + `2s` warmup, **`0` errors across all 15 runs**):
+Measured with **`oha 1.17.0`** (default load generator; automatic fallback to built-in `dprx-loadgen` or `LOADGEN=dprx-loadgen`) on a 16-core Linux host (CPU pinning: `0-3` proxy with 4 workers, `4-7` `oha`, `8-11` synthetic Rust upstreams; `nginx:stable` Debian/`glibc` with `--network host`, `access_log off`, `proxy_http_version 1.1`, `keepalive 256`, `proxy_buffering off`; `10s` duration + `2s` warmup, **`0` errors across all 18 runs**):
 
 | Scenario | `dprx-mt` | `dprx-tpc` | `nginx:stable` | `dprx-mt` vs Nginx | `dprx-tpc` vs Nginx |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `small-c64` (128 B KA) | 219,579 | 214,675 | 251,252 | **87.4%** | **85.4%** |
-| `small-c256` (128 B KA) | 229,319 | 208,749 | 253,177 | **90.6%** | **82.5%** |
-| `64k-c128` (64 KB stream) | **63,344** (3.96 GB/s) | 53,512 (3.34 GB/s) | 31,474 (1.97 GB/s) | **201.3% (2×)** | **170.0%** |
-| `close-c128` (`Connection: close`) | **99,384** | 84,516 | 86,473 | **114.9%** | **97.7%** |
-| `lb-swrr-c256` (3 upstreams SWRR) | 223,686 | 198,706 | 235,408 | **95.0%** | **84.4%** |
+| `small-c64` (128 B KA) | 217,715 | 221,790 | 300,572 | **72.4%** | **73.8%** |
+| `small-c256` (128 B KA) | 227,486 | 197,702 | 250,570 | **90.8%** | **78.9%** |
+| `64k-c128` (64 KB stream) | **67,708** (4.23 GB/s) | 57,594 (3.60 GB/s) | 33,172 (2.07 GB/s) | **204.1% (2×)** | **173.6%** |
+| `close-c128` (`Connection: close`) | **98,002** | 84,486 | 87,285 | **112.3%** | **96.8%** |
+| `lb-swrr-c256` (3 upstreams SWRR) | 225,308 | 204,123 | 240,480 | **93.7%** | **84.9%** |
+| `qps100k-c128` (100k req/s SLA `p99`) | **3.743 ms** | **1.534 ms** | 13.366 ms | **3.6× lower p99** | **8.7× lower p99** |
 
 Full table with `p50`/`p95`/`p99`/`p99.9` latencies, RSS, and **Before vs After** comparison for [ADR 0007](docs/adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md) in [05. Comparative Benchmarking vs Nginx](docs/handbook/05-benchmarking.md).
 
 ```bash
+# Uses `oha` by default when installed, falls back to `dprx-loadgen`
 ./benches/run_bench.sh
+
+# Explicitly select load generator
+LOADGEN=oha ./benches/run_bench.sh
+LOADGEN=dprx-loadgen ./benches/run_bench.sh
 ```
 
 ## Documentation
