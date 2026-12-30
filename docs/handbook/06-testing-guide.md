@@ -18,7 +18,7 @@ cargo test --test integration least_connections_routes_around_slow_backend -- --
 cargo doc --no-deps --open
 ```
 
-## Unit Tests Map (18 tests)
+## Unit Tests Map (20 tests)
 
 | Module | Test | What It Guarantees |
 | :--- | :--- | :--- |
@@ -27,6 +27,7 @@ cargo doc --no-deps --open
 | `config::mod` | `zero_weight_fails_validation` | Rejects weight `0` on targets. |
 | `config::mod` | `invalid_authority_fails_validation` | Rejects full URLs with scheme/path in `target.address`. |
 | `config::mod` | `duplicate_route_fails_validation` | Normalizes host (case-insensitive) and trailing `/` before duplicate detection. |
+| `config::mod` | `invalid_limits_and_missing_tls_files_fail_validation` | Rejects `max_connections = 0`, `max_body_size = 0`, and missing TLS PEM paths at validation time. |
 | `metrics::mod` | `sharded_metrics_aggregate_accurately_across_threads` | 8 threads increment concurrently and `aggregate()` sums to exactly `4000` with no lost updates. |
 | `balancer::mod` | `tracked_selection_decrements_on_drop_and_untracked_does_not` | `Selection::untracked` never touches `active_conns`; `Selection::tracked` increments and returns to `0` on drop. |
 | `balancer::mod` | `passive_failure_ejects_and_recovers` | Evicts after `max_fails` consecutive failures and re-admits (half-open) after timeout. |
@@ -39,9 +40,10 @@ cargo doc --no-deps --open
 | `proxy::mod` | `builds_upstream_uri_with_and_without_strip_prefix` | Preserves query strings and normalizes `/v1?a=1` → `/?a=1` when stripping prefix. |
 | `proxy::headers` | `strips_standard_and_connection_nominated_headers` | Strips RFC 9110 headers and custom headers nominated in `Connection`. |
 | `proxy::headers` | `preserves_upgrade_headers_when_upgrading` | Keeps `Connection: Upgrade` and `Upgrade` when an upgrade is active. |
-| `proxy::headers` | `appends_forwarded_and_x_forwarded_for` | Appends client IP to `X-Forwarded-For`, emits `Forwarded` (RFC 7239) and `Via: 1.1 dprx`. |
+| `proxy::headers` | `appends_forwarded_and_x_forwarded_for_with_https_proto` | Appends client IP to `X-Forwarded-For`, emits `Forwarded` (RFC 7239) with `proto=https`, and adds `Via: 1.1 dprx`. |
+| `proxy::headers` | `request_id_preserves_existing_or_generates_hex` | Generates 32-char hex `X-Request-Id` when absent and preserves existing values. |
 
-## End-to-End Integration Tests (`tests/integration.rs`, 13 tests)
+## End-to-End Integration Tests (`tests/integration.rs`, 20 tests)
 
 1. **`forwards_get_and_large_streaming_post`:** verifies regular `GET` and a **4 MB** `POST` payload byte-for-byte.
 2. **`reuses_keep_alive_connection`:** sends 5 sequential requests over a single TCP socket confirming real keep-alive reuse.
@@ -56,6 +58,13 @@ cargo doc --no-deps --open
 11. **`hot_reload_swaps_upstream_seamlessly`:** atomically swaps `AppState` via `ArcSwap` and verifies immediate cutover from `v1` to `v2`.
 12. **`active_health_check_recovers_backend`:** starts a backend returning `503` on `/health` (`dprx` returns `503`), flips `/health` to `200`, and confirms automatic recovery.
 13. **`metrics_endpoint_exposes_prometheus_counters`:** validates Prometheus exposition output on `/metrics`.
+14. **`tls_http1_and_http2_alpn_with_https_forwarded_headers`:** generates an ephemeral self-signed certificate with `rcgen`, verifies HTTPS/1.1 (`X-Forwarded-Proto: https`) and multiplexed HTTP/2 (`ALPN: h2`) over a single TLS connection.
+15. **`tls_certificate_hot_reload_via_arc_swap`:** rotates PEM cert/key on disk and swaps `AppState` via `ArcSwap`, verifying subsequent TLS handshakes immediately serve the new certificate.
+16. **`max_connections_rejects_excess_connections`:** enforces `max_connections = 1`, confirms excess TCP connections are dropped and counted in `rejected_connections_total`, and verifies permit release after completion.
+17. **`max_body_size_rejects_oversized_requests_with_413`:** verifies `200 OK` within limit, fast-path `413` via `Content-Length`, and streaming `413` on oversized `Transfer-Encoding: chunked` uploads.
+18. **`request_id_preserves_and_generates_header`:** confirms 32-char hex `X-Request-Id` generation/echo and verbatim preservation of client-supplied IDs.
+19. **`idempotent_failover_retry_masks_dead_backend`:** verifies transparent retry onto a healthy peer when a dead backend is still in rotation (`200 OK` + `retries_total` incremented).
+20. **`metrics_exposes_latency_histogram_when_enabled`:** confirms `dprx_request_duration_seconds_bucket` and `_count` populate accurately when latency sampling is active.
 
 ## Writing a New Integration Test
 

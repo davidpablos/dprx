@@ -1,4 +1,5 @@
-//! HTTP header sanitization (RFC 9110 §7.6.1) and proxy tracing headers (RFC 7239).
+//! HTTP header sanitization (RFC 9110 §7.6.1), proxy tracing headers (RFC 7239),
+//! and optional `X-Request-Id` propagation.
 //!
 //! # Hot-path optimizations
 //!
@@ -9,15 +10,56 @@
 //! - The upstream `Host` header is passed as a pre-built `&HeaderValue` from `Backend`.
 
 use std::net::IpAddr;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 
 static X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 static X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 static X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 static TRAILERS: HeaderName = HeaderName::from_static("trailers");
 static VIA_VALUE: HeaderValue = HeaderValue::from_static("1.1 dprx");
+
+static REQ_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static INSTANCE_PREFIX: OnceLock<u64> = OnceLock::new();
+
+fn instance_prefix() -> u64 {
+    *INSTANCE_PREFIX.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = u64::from(std::process::id());
+        nanos ^ (pid.rotate_left(32))
+    })
+}
+
+/// Preserves an existing `X-Request-Id` header or generates a fast lock-free 128-bit hex ID.
+/// Returns the header value so it can also be echoed on the response.
+#[inline]
+pub fn ensure_request_id(headers: &mut HeaderMap) -> Option<HeaderValue> {
+    if let Some(existing) = headers.get(&X_REQUEST_ID) {
+        return Some(existing.clone());
+    }
+    let seq = REQ_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let prefix = instance_prefix();
+    let id = format!("{prefix:016x}{seq:016x}");
+    if let Ok(val) = HeaderValue::from_str(&id) {
+        headers.insert(X_REQUEST_ID.clone(), val.clone());
+        return Some(val);
+    }
+    None
+}
+
+/// Echoes a request ID onto the outgoing client response.
+#[inline]
+pub fn set_response_request_id(headers: &mut HeaderMap, val: HeaderValue) {
+    headers.insert(X_REQUEST_ID.clone(), val);
+}
 
 /// Removes RFC 9110 §7.6.1 hop-by-hop headers and any custom header names listed inside
 /// `Connection`. When `preserve_upgrade` is `true`, `Connection` and `Upgrade` are kept
@@ -65,12 +107,14 @@ pub fn strip_hop_by_hop(headers: &mut HeaderMap, preserve_upgrade: bool) {
 
 /// Sanitizes hop-by-hop headers, updates `Host`, and optionally appends RFC 7239 /
 /// `X-Forwarded-*` / `Via` headers before forwarding a request to an upstream backend.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn prepare_upstream_request_headers(
     headers: &mut HeaderMap,
     upstream_host_header: &HeaderValue,
     original_host: Option<&str>,
     client_ip: IpAddr,
+    proto: &'static str,
     preserve_host: bool,
     is_upgrade: bool,
     add_forwarded_headers: bool,
@@ -79,6 +123,12 @@ pub fn prepare_upstream_request_headers(
 
     if !preserve_host {
         headers.insert(header::HOST, upstream_host_header.clone());
+    } else if !headers.contains_key(header::HOST)
+        && let Some(host) = original_host
+        && let Ok(v) = HeaderValue::from_str(host)
+    {
+        // HTTP/2 clients send `:authority` instead of `Host`; synthesize `Host` for HTTP/1.1 upstreams.
+        headers.insert(header::HOST, v);
     }
 
     if !add_forwarded_headers {
@@ -95,7 +145,7 @@ pub fn prepare_upstream_request_headers(
         headers.insert(X_FORWARDED_FOR.clone(), v);
     }
 
-    headers.insert(X_FORWARDED_PROTO.clone(), HeaderValue::from_static("http"));
+    headers.insert(X_FORWARDED_PROTO.clone(), HeaderValue::from_static(proto));
 
     if let Some(host) = original_host
         && let Ok(v) = HeaderValue::from_str(host)
@@ -111,9 +161,9 @@ pub fn prepare_upstream_request_headers(
     let forwarded_entry = match original_host {
         Some(host) if !host.is_empty() => {
             let escaped = host.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("for={formatted_for};proto=http;host=\"{escaped}\"")
+            format!("for={formatted_for};proto={proto};host=\"{escaped}\"")
         }
-        _ => format!("for={formatted_for};proto=http"),
+        _ => format!("for={formatted_for};proto={proto}"),
     };
     if let Ok(v) = HeaderValue::from_str(&forwarded_entry) {
         headers.append(header::FORWARDED, v);
@@ -169,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn appends_forwarded_and_x_forwarded_for() {
+    fn appends_forwarded_and_x_forwarded_for_with_https_proto() {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.10"));
         let upstream_host = HeaderValue::from_static("127.0.0.1:9001");
@@ -179,6 +229,7 @@ mod tests {
             &upstream_host,
             Some("api.example.com"),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            "https",
             false,
             false,
             true,
@@ -189,12 +240,25 @@ mod tests {
             headers.get("x-forwarded-for").unwrap(),
             "203.0.113.10, 10.0.0.2"
         );
-        assert_eq!(headers.get("x-forwarded-proto").unwrap(), "http");
+        assert_eq!(headers.get("x-forwarded-proto").unwrap(), "https");
         assert_eq!(headers.get("x-forwarded-host").unwrap(), "api.example.com");
         assert_eq!(
             headers.get(header::FORWARDED).unwrap(),
-            "for=10.0.0.2;proto=http;host=\"api.example.com\""
+            "for=10.0.0.2;proto=https;host=\"api.example.com\""
         );
         assert_eq!(headers.get(header::VIA).unwrap(), "1.1 dprx");
+    }
+
+    #[test]
+    fn request_id_preserves_existing_or_generates_hex() {
+        let mut h1 = HeaderMap::new();
+        let generated = ensure_request_id(&mut h1).expect("generated");
+        assert_eq!(generated.to_str().unwrap().len(), 32);
+        assert_eq!(h1.get("x-request-id").unwrap(), &generated);
+
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-request-id", HeaderValue::from_static("client-trace-42"));
+        let kept = ensure_request_id(&mut h2).expect("kept");
+        assert_eq!(kept, "client-trace-42");
     }
 }

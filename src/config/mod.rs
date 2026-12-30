@@ -5,7 +5,7 @@ pub mod reload;
 use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::ValueEnum;
@@ -27,6 +27,8 @@ pub enum ConfigError {
 pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
     pub pool: PoolConfig,
     pub upstreams: Vec<UpstreamConfig>,
     pub routes: Vec<RouteConfig>,
@@ -42,6 +44,7 @@ pub enum RuntimeMode {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
+    #[serde(default)]
     pub listen: Vec<SocketAddr>,
     #[serde(default)]
     pub workers: Option<usize>,
@@ -57,9 +60,27 @@ pub struct ServerConfig {
     pub metrics_listen: Option<SocketAddr>,
     #[serde(default = "default_true")]
     pub add_forwarded_headers: bool,
+    /// Optional global admission cap on concurrent open client connections.
+    #[serde(default)]
+    pub max_connections: Option<usize>,
+    /// Optional maximum incoming request body size in bytes (`413 Payload Too Large` on overflow).
+    #[serde(default)]
+    pub max_body_size: Option<u64>,
+    /// Inject or preserve `X-Request-Id` on every proxied request and response.
+    #[serde(default)]
+    pub request_id: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TlsConfig {
+    pub listen: Vec<SocketAddr>,
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    #[serde(default = "default_alpn_protocols")]
+    pub alpn_protocols: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PoolConfig {
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
@@ -69,6 +90,14 @@ pub struct PoolConfig {
     pub connect_timeout_ms: u64,
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
+    /// Optional exact HTTP/1.1 read buffer size (bytes) on upstream connections.
+    /// Raising this (e.g. `65536`) reduces read syscalls for larger payloads.
+    #[serde(default = "default_read_buffer_bytes")]
+    pub read_buffer_bytes: Option<usize>,
+    /// Maximum cross-backend failover retries for idempotent empty-body requests
+    /// (`GET`, `HEAD`, `OPTIONS`) when an upstream pool has multiple targets.
+    #[serde(default = "default_max_retries")]
+    pub max_retries: usize,
 }
 
 impl Default for PoolConfig {
@@ -78,6 +107,8 @@ impl Default for PoolConfig {
             max_idle_per_host: default_max_idle_per_host(),
             connect_timeout_ms: default_connect_timeout_ms(),
             request_timeout_ms: default_request_timeout_ms(),
+            read_buffer_bytes: default_read_buffer_bytes(),
+            max_retries: default_max_retries(),
         }
     }
 }
@@ -149,6 +180,9 @@ fn default_header_read_timeout_secs() -> u64 {
 fn default_true() -> bool {
     true
 }
+fn default_alpn_protocols() -> Vec<String> {
+    vec!["h2".to_string(), "http/1.1".to_string()]
+}
 fn default_idle_timeout_secs() -> u64 {
     90
 }
@@ -160,6 +194,12 @@ fn default_connect_timeout_ms() -> u64 {
 }
 fn default_request_timeout_ms() -> u64 {
     30000
+}
+fn default_read_buffer_bytes() -> Option<usize> {
+    Some(64 * 1024)
+}
+fn default_max_retries() -> usize {
+    1
 }
 fn default_passive_max_fails() -> u32 {
     3
@@ -215,10 +255,15 @@ impl Config {
         Duration::from_secs(self.server.header_read_timeout_secs)
     }
 
+    pub fn total_listeners(&self) -> usize {
+        self.server.listen.len() + self.tls.as_ref().map_or(0, |t| t.listen.len())
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.server.listen.is_empty() {
+        if self.total_listeners() == 0 {
             return Err(ConfigError::Validation(
-                "server.listen must contain at least one address".into(),
+                "at least one HTTP (server.listen) or HTTPS (tls.listen) address must be configured"
+                    .into(),
             ));
         }
 
@@ -236,9 +281,60 @@ impl Config {
             ));
         }
 
+        if let Some(max_conns) = self.server.max_connections
+            && max_conns == 0
+        {
+            return Err(ConfigError::Validation(
+                "server.max_connections must be greater than 0".into(),
+            ));
+        }
+
+        if let Some(max_body) = self.server.max_body_size
+            && max_body == 0
+        {
+            return Err(ConfigError::Validation(
+                "server.max_body_size must be greater than 0".into(),
+            ));
+        }
+
+        if let Some(tls) = &self.tls {
+            if tls.listen.is_empty() {
+                return Err(ConfigError::Validation(
+                    "tls.listen must contain at least one address when [tls] is set".into(),
+                ));
+            }
+            if !tls.cert_path.exists() {
+                return Err(ConfigError::Validation(format!(
+                    "tls.cert_path '{}' does not exist",
+                    tls.cert_path.display()
+                )));
+            }
+            if !tls.key_path.exists() {
+                return Err(ConfigError::Validation(format!(
+                    "tls.key_path '{}' does not exist",
+                    tls.key_path.display()
+                )));
+            }
+            for proto in &tls.alpn_protocols {
+                if proto != "h2" && proto != "http/1.1" {
+                    return Err(ConfigError::Validation(format!(
+                        "unsupported tls.alpn_protocols entry '{proto}' (expected 'h2' or 'http/1.1')"
+                    )));
+                }
+            }
+        }
+
         if self.pool.connect_timeout_ms == 0 || self.pool.request_timeout_ms == 0 {
             return Err(ConfigError::Validation(
                 "pool timeouts must be greater than 0".into(),
+            ));
+        }
+
+        if let Some(buf) = self.pool.read_buffer_bytes
+            && buf < 1024
+        {
+            return Err(ConfigError::Validation(
+                "pool.read_buffer_bytes must be at least 1024 bytes".into(),
             ));
         }
 
@@ -371,6 +467,8 @@ upstream = "backend"
         assert_eq!(cfg.server.backlog, 4096);
         assert_eq!(cfg.server.runtime, RuntimeMode::MultiThread);
         assert!(cfg.server.add_forwarded_headers);
+        assert_eq!(cfg.pool.read_buffer_bytes, Some(64 * 1024));
+        assert_eq!(cfg.pool.max_retries, 1);
         assert_eq!(cfg.upstreams[0].algorithm, Algorithm::RoundRobin);
     }
 
@@ -451,5 +549,42 @@ upstream = "backend"
 "#;
         let cfg = Config::from_toml_str(toml).expect("should parse");
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_limits_and_missing_tls_files_fail_validation() {
+        let bad_conns = r#"
+[server]
+listen = ["127.0.0.1:8080"]
+max_connections = 0
+[[upstreams]]
+name = "b"
+targets = [{ address = "127.0.0.1:9001" }]
+[[routes]]
+path_prefix = "/"
+upstream = "b"
+"#;
+        assert!(
+            Config::from_toml_str(bad_conns)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+
+        let bad_tls = r#"
+[server]
+listen = []
+[tls]
+listen = ["127.0.0.1:8443"]
+cert_path = "/nonexistent/cert.pem"
+key_path = "/nonexistent/key.pem"
+[[upstreams]]
+name = "b"
+targets = [{ address = "127.0.0.1:9001" }]
+[[routes]]
+path_prefix = "/"
+upstream = "b"
+"#;
+        assert!(Config::from_toml_str(bad_tls).unwrap().validate().is_err());
     }
 }

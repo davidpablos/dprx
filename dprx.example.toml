@@ -2,32 +2,49 @@
 # Validate with: dprx --validate -c dprx.example.toml
 
 [server]
-# One or more listen addresses (IPv4 and IPv6 supported)
+# One or more plain HTTP listen addresses (IPv4 and IPv6 supported)
 listen = ["127.0.0.1:8080"]
 # Omit to auto-detect available CPU cores
 workers = 4
-# Execution model: "multi-thread" (Tokio work-stealing) or "thread-per-core" (SO_REUSEPORT)
-runtime = "multi-thread"
+# Execution model: "multi-thread" (Tokio work-stealing) or "thread-per-core" (SO_REUSEPORT + CPU pinning)
+runtime = "thread-per-core"
 # TCP listen backlog
 backlog = 4096
 # Seconds to wait for in-flight requests to complete during SIGTERM/SIGINT
 shutdown_timeout_secs = 30
-# Maximum time to receive HTTP request headers (slowloris protection)
+# Maximum time to receive HTTP request headers or complete TLS handshakes
 header_read_timeout_secs = 15
-# Optional Prometheus /metrics and /healthz endpoint
+# Optional Prometheus /metrics (with latency histograms) and /healthz endpoint
 metrics_listen = "127.0.0.1:9100"
 # Append RFC 7239 Forwarded, X-Forwarded-*, and Via headers
 add_forwarded_headers = true
+# Optional global admission limit on concurrent open client connections
+max_connections = 10000
+# Optional maximum incoming request body size in bytes (413 Payload Too Large on overflow)
+max_body_size = 10485760
+# Preserve or generate X-Request-Id header on requests and responses
+request_id = true
+
+# Optional TLS termination + HTTP/2 (ALPN) listener (certificates hot-reload on SIGHUP)
+# [tls]
+# listen = ["0.0.0.0:8443", "[::]:8443"]
+# cert_path = "certs/fullchain.pem"
+# key_path = "certs/privkey.pem"
+# alpn_protocols = ["h2", "http/1.1"]
 
 [pool]
 # Idle keep-alive connection lifetime in upstream pool
 idle_timeout_secs = 90
-# Maximum idle keep-alive connections cached per upstream host (per pool)
+# Maximum idle keep-alive connections cached per upstream host (per thread in thread-per-core)
 max_idle_per_host = 256
 # Upstream TCP connect timeout in milliseconds
 connect_timeout_ms = 3000
 # End-to-end upstream response header timeout in milliseconds
 request_timeout_ms = 30000
+# Upstream HTTP/1.1 read buffer size in bytes (reduces syscalls for larger payloads)
+read_buffer_bytes = 65536
+# Cross-backend failover retries for idempotent empty-body requests (GET/HEAD/OPTIONS)
+max_retries = 1
 
 [[upstreams]]
 name = "api_pool"

@@ -16,6 +16,7 @@ idle_timeout_secs = 65
 max_idle_per_host = 256
 connect_timeout_ms = 3000
 request_timeout_ms = 30000
+max_retries = 0
 
 [[upstreams]]
 name = "single_backend"

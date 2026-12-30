@@ -13,6 +13,7 @@ This directory documents the key architectural decisions behind **`dprx`**, the 
 | [0005](0005-multi-thread-vs-thread-per-core-reuseport.md) | Dual Runtime Mode: `multi-thread` vs `thread-per-core` (`SO_REUSEPORT`) | Accepted | 2026-12-30 |
 | [0006](0006-fair-nginx-benchmark-methodology.md) | Fair Nginx Benchmark Methodology | Accepted | 2026-12-30 |
 | [0007](0007-hot-path-zero-alloc-and-cache-line-optimization.md) | Hot-Path Optimizations (Zero-Alloc and Cache-Line Alignment) | Accepted | 2026-12-30 |
+| [0008](0008-tls-http2-and-production-hardening.md) | TLS Termination, HTTP/2 ALPN, and Production Hardening | Accepted | 2026-12-30 |
 
 ## Format
 

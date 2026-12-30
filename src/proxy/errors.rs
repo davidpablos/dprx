@@ -1,4 +1,4 @@
-//! Static plain-text HTTP error responses (`404`, `502`, `503`, `504`) with zero heap allocation.
+//! Static plain-text HTTP error responses (`404`, `413`, `502`, `503`, `504`) with zero heap allocation.
 
 use bytes::Bytes;
 use http::{Response, StatusCode, header};
@@ -19,6 +19,11 @@ fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<ProxyBody
 #[inline]
 pub fn not_found() -> Response<ProxyBody> {
     plain_response(StatusCode::NOT_FOUND, b"404 Not Found\n")
+}
+
+#[inline]
+pub fn payload_too_large() -> Response<ProxyBody> {
+    plain_response(StatusCode::PAYLOAD_TOO_LARGE, b"413 Payload Too Large\n")
 }
 
 #[inline]

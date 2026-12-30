@@ -1,13 +1,17 @@
-//! `dprx` — High-performance HTTP/1.1 reverse proxy built on Tokio and Hyper 1.x.
+#![forbid(unsafe_code)]
+//! `dprx` — High-performance HTTP/1.1 & HTTP/2 TLS reverse proxy built on Tokio, Hyper 1.x, and `rustls`.
 //!
 //! # Architecture overview
 //!
-//! - [`config`]: TOML schema, semantic validation, and lock-free `SIGHUP` hot reload via `ArcSwap`.
-//! - [`metrics`]: Cache-line-sharded Prometheus counters and `/metrics` + `/healthz` server.
+//! - [`config`]: TOML schema, semantic validation, and lock-free `SIGHUP` hot reload via `ArcSwap`
+//!   (including upstreams, routes, `[pool]` parameters, and TLS certificates).
+//! - [`metrics`]: Cache-line-sharded Prometheus counters, latency histograms, and `/metrics` + `/healthz`.
 //! - [`balancer`]: Round Robin, precomputed Nginx Smooth WRR, Least Connections (RAII), and health checks.
 //! - [`router`]: Virtual-host + `matchit` radix-tree router respecting segment boundaries.
-//! - [`proxy`]: Zero-copy streaming pipeline, RFC 9110/7239 header handling, and HTTP `101` upgrades.
-//! - [`server`]: `socket2` listener setup, `multi-thread` vs `thread-per-core` runtimes, and graceful shutdown.
+//! - [`proxy`]: Zero-copy streaming pipeline, `LimitedIncoming` body limits, cross-backend idempotent
+//!   failover retries, RFC 9110/7239 header handling, `X-Request-Id`, and HTTP `101` upgrades.
+//! - [`server`]: `socket2` listener setup, `tokio-rustls` TLS termination + HTTP/2 ALPN, admission
+//!   control (`max_connections`), CPU-pinned `thread-per-core` vs `multi-thread` runtimes, and graceful shutdown.
 
 pub mod balancer;
 pub mod config;

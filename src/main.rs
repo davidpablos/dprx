@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -16,7 +18,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "dprx",
     version,
-    about = "High-performance HTTP/1.1 reverse proxy in Rust (Tokio + Hyper 1.x)"
+    about = "High-performance HTTP/1.1 & HTTP/2 TLS reverse proxy in Rust (Tokio + Hyper 1.x + rustls)"
 )]
 struct Cli {
     /// Path to TOML configuration file.
@@ -66,9 +68,11 @@ fn main() -> Result<()> {
         .with_context(|| format!("invalid configuration in {}", cli.config.display()))?;
 
     if cli.validate {
+        let tls_listeners = cfg.tls.as_ref().map_or(0, |t| t.listen.len());
         println!(
-            "Configuration OK: {} listener(s), {} upstream(s), {} route(s), runtime={:?}, workers={}",
+            "Configuration OK: {} HTTP listener(s), {} HTTPS listener(s), {} upstream(s), {} route(s), runtime={:?}, workers={}",
             cfg.server.listen.len(),
+            tls_listeners,
             cfg.upstreams.len(),
             cfg.routes.len(),
             cfg.server.runtime,
@@ -81,7 +85,8 @@ fn main() -> Result<()> {
         config = %cli.config.display(),
         runtime = ?cfg.server.runtime,
         workers = cfg.effective_workers(),
-        listeners = ?cfg.server.listen,
+        http_listeners = ?cfg.server.listen,
+        https_listeners = ?cfg.tls.as_ref().map(|t| &t.listen),
         "starting dprx"
     );
 

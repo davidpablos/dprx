@@ -11,33 +11,46 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
 
 use dprx::config::Config;
 use dprx::config::reload::{AppState, SharedState};
 use dprx::metrics::{Metrics, serve_metrics_listener};
-use dprx::proxy::client::build_client;
-use dprx::server::{ServeParams, bind_tcp_listener, serve_listener};
+use dprx::proxy::client::ReloadableClient;
+use dprx::server::{ServeParams, bind_tcp_listener, serve_listener, serve_tls_listener};
 
 struct TestProxy {
     addr: SocketAddr,
     state: SharedState,
+    metrics: Arc<Metrics>,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl TestProxy {
     async fn start(toml: &str) -> Self {
+        Self::start_with_metrics(toml, Metrics::new()).await
+    }
+
+    async fn start_with_metrics(toml: &str, metrics: Arc<Metrics>) -> Self {
         let cfg = Config::from_toml_str(toml).expect("valid config");
         cfg.validate().expect("config validates");
-        let state = Arc::new(ArcSwap::from_pointee(
-            AppState::from_config(&cfg).expect("app state"),
-        ));
-        let metrics = Metrics::new();
-        let client = build_client(&cfg.pool);
+        let initial_state = AppState::from_config(&cfg).expect("app state");
+        let pool_gen = initial_state.pool_generation;
+        let state = Arc::new(ArcSwap::from_pointee(initial_state));
+        let client = ReloadableClient::new(&cfg.pool, pool_gen);
+        let conn_limiter = cfg
+            .server
+            .max_connections
+            .map(|limit| Arc::new(Semaphore::new(limit)));
         let listener =
             bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024, false).expect("bind proxy");
         let addr = listener.local_addr().unwrap();
@@ -49,12 +62,14 @@ impl TestProxy {
             metrics: Arc::clone(&metrics),
             header_read_timeout: Duration::from_secs(5),
             shutdown_timeout: Duration::from_secs(5),
+            conn_limiter,
         };
         let task = tokio::spawn(serve_listener(listener, params, shutdown_rx));
 
         Self {
             addr,
             state,
+            metrics,
             shutdown_tx,
             task,
         }
@@ -64,6 +79,110 @@ impl TestProxy {
         let _ = self.shutdown_tx.send(true);
         let _ = self.task.await;
     }
+}
+
+struct TestTlsProxy {
+    addr: SocketAddr,
+    state: SharedState,
+    metrics: Arc<Metrics>,
+    cert_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
+    _temp_dir: TempDir,
+    shutdown_tx: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestTlsProxy {
+    async fn start(up_addr: SocketAddr, san: &str) -> (Self, Vec<u8>) {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let cert_path = temp_dir.path().join("cert.pem");
+        let key_path = temp_dir.path().join("key.pem");
+
+        let ck = rcgen::generate_simple_self_signed(vec![san.to_string()]).expect("self-signed");
+        std::fs::write(&cert_path, ck.cert.pem()).expect("write cert");
+        std::fs::write(&key_path, ck.key_pair.serialize_pem()).expect("write key");
+        let cert_der = ck.cert.der().to_vec();
+
+        let toml = format!(
+            r#"
+[server]
+listen = []
+add_forwarded_headers = true
+
+[tls]
+listen = ["127.0.0.1:0"]
+cert_path = "{}"
+key_path = "{}"
+alpn_protocols = ["h2", "http/1.1"]
+
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up_addr}" }}]
+
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#,
+            cert_path.display(),
+            key_path.display()
+        );
+
+        let cfg = Config::from_toml_str(&toml).expect("valid tls config");
+        cfg.validate().expect("tls config validates");
+        let initial_state = AppState::from_config(&cfg).expect("app state");
+        let pool_gen = initial_state.pool_generation;
+        let state = Arc::new(ArcSwap::from_pointee(initial_state));
+        let metrics = Metrics::new();
+        let client = ReloadableClient::new(&cfg.pool, pool_gen);
+        let listener =
+            bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024, false).expect("bind tls");
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let params = ServeParams {
+            state: Arc::clone(&state),
+            client,
+            metrics: Arc::clone(&metrics),
+            header_read_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(5),
+            conn_limiter: None,
+        };
+        let task = tokio::spawn(serve_tls_listener(listener, params, shutdown_rx));
+
+        (
+            Self {
+                addr,
+                state,
+                metrics,
+                cert_path,
+                key_path,
+                _temp_dir: temp_dir,
+                shutdown_tx,
+                task,
+            },
+            cert_der,
+        )
+    }
+
+    async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.task.await;
+    }
+}
+
+fn build_tls_connector(cert_der: &[u8], alpn: &[&[u8]]) -> TlsConnector {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(cert_der.to_vec()))
+        .expect("add root cert");
+    let mut cfg =
+        RustlsClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    TlsConnector::from(Arc::new(cfg))
 }
 
 async fn spawn_echo_upstream(label: &'static str) -> SocketAddr {
@@ -394,6 +513,7 @@ listen = ["127.0.0.1:0"]
 [pool]
 connect_timeout_ms = 500
 request_timeout_ms = 120
+max_retries = 0
 [[upstreams]]
 name = "pool"
 algorithm = "round_robin"
@@ -907,6 +1027,424 @@ upstream = "lc"
     for backend in route.upstream.backends() {
         assert_eq!(backend.active_conns(), 0);
     }
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn tls_http1_and_http2_alpn_with_https_forwarded_headers() {
+    let up = spawn_echo_upstream("tls-up").await;
+    let (proxy, cert_der) = TestTlsProxy::start(up, "localhost").await;
+
+    // 1. HTTPS over HTTP/1.1 via ALPN negotiation
+    let h1_connector = build_tls_connector(&cert_der, &[b"http/1.1"]);
+    let tcp = TcpStream::connect(proxy.addr).await.unwrap();
+    let tls = h1_connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .uri("/headers")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("x-forwarded-proto: https"));
+    assert!(body.contains("forwarded: for=127.0.0.1;proto=https;host=\"localhost\""));
+
+    // 2. HTTPS over HTTP/2 (ALPN "h2") with multiplexed concurrent requests
+    let h2_connector = build_tls_connector(&cert_der, &[b"h2", b"http/1.1"]);
+    let tcp2 = TcpStream::connect(proxy.addr).await.unwrap();
+    let tls2 = h2_connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+        .await
+        .unwrap();
+    assert_eq!(tls2.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+
+    let (mut h2_sender, h2_conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls2))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    let mut handles = Vec::new();
+    for path in ["/headers", "/stream-a", "/stream-b"] {
+        let req = Request::builder()
+            .uri(format!("https://localhost{path}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let fut = h2_sender.send_request(req);
+        handles.push((path, tokio::spawn(fut)));
+    }
+
+    for (path, handle) in handles {
+        let resp = handle.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        if path == "/headers" {
+            assert!(text.contains("x-forwarded-proto: https"));
+            assert!(text.contains("x-forwarded-host: localhost"));
+        } else {
+            assert_eq!(text, format!("tls-up:{path}"));
+        }
+    }
+
+    assert!(proxy.metrics.requests_total() >= 4);
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn tls_certificate_hot_reload_via_arc_swap() {
+    let up = spawn_echo_upstream("cert-up").await;
+    let (proxy, cert_a_der) = TestTlsProxy::start(up, "alpha.local").await;
+
+    // Connect before reload: server must present cert A.
+    let conn_a = build_tls_connector(&cert_a_der, &[b"http/1.1"]);
+    let tcp_a = TcpStream::connect(proxy.addr).await.unwrap();
+    let tls_a = conn_a
+        .connect(ServerName::try_from("alpha.local").unwrap(), tcp_a)
+        .await
+        .unwrap();
+    let peer_a = tls_a.get_ref().1.peer_certificates().unwrap();
+    assert_eq!(peer_a[0].as_ref(), cert_a_der.as_slice());
+    drop(tls_a);
+
+    // Overwrite cert/key on disk with cert B and hot-swap AppState.
+    let ck_b = rcgen::generate_simple_self_signed(vec!["beta.local".to_string()]).unwrap();
+    std::fs::write(&proxy.cert_path, ck_b.cert.pem()).unwrap();
+    std::fs::write(&proxy.key_path, ck_b.key_pair.serialize_pem()).unwrap();
+    let cert_b_der = ck_b.cert.der().to_vec();
+
+    let cfg_b = Config::from_toml_str(&format!(
+        r#"
+[server]
+listen = []
+[tls]
+listen = ["127.0.0.1:0"]
+cert_path = "{}"
+key_path = "{}"
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#,
+        proxy.cert_path.display(),
+        proxy.key_path.display()
+    ))
+    .unwrap();
+    let prev = proxy.state.load();
+    let next_state = AppState::from_config_with_prev(&cfg_b, Some(&prev)).unwrap();
+    proxy.state.store(Arc::new(next_state));
+
+    // New TLS connections must immediately present cert B.
+    let conn_b = build_tls_connector(&cert_b_der, &[b"http/1.1"]);
+    let tcp_b = TcpStream::connect(proxy.addr).await.unwrap();
+    let tls_b = conn_b
+        .connect(ServerName::try_from("beta.local").unwrap(), tcp_b)
+        .await
+        .unwrap();
+    let peer_b = tls_b.get_ref().1.peer_certificates().unwrap();
+    assert_eq!(peer_b[0].as_ref(), cert_b_der.as_slice());
+    drop(tls_b);
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_connections_rejects_excess_connections() {
+    let up = spawn_echo_upstream("limited").await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+[server]
+listen = ["127.0.0.1:0"]
+max_connections = 1
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#
+    ))
+    .await;
+
+    let addr = proxy.addr;
+    // Occupy the single allowed connection with a 250ms request.
+    let slow_task = tokio::spawn(async move {
+        let req = Request::builder()
+            .uri("/slow")
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        send_http(addr, req).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A second concurrent TCP connection must be dropped by the Semaphore admission gate.
+    if let Ok(mut second) = TcpStream::connect(proxy.addr).await {
+        let _ = second
+            .write_all(b"GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut buf = [0u8; 64];
+        let n = second.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(
+            n, 0,
+            "expected rejected connection to close without HTTP response"
+        );
+    }
+
+    assert!(
+        proxy.metrics.rejected_connections_total() >= 1,
+        "expected rejected_connections_total >= 1"
+    );
+
+    // Wait for the first request to complete and release its permit.
+    let (status, _, body) = slow_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"limited");
+
+    // Once released, new connections succeed again.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let req = Request::builder()
+        .uri("/after")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, _, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"limited:/after");
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_body_size_rejects_oversized_requests_with_413() {
+    let up = spawn_echo_upstream("body-up").await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+[server]
+listen = ["127.0.0.1:0"]
+max_body_size = 1024
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#
+    ))
+    .await;
+
+    // 1. Within limit -> 200 OK
+    let ok_payload = Bytes::from(vec![b'A'; 512]);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/echo-body")
+        .header(header::HOST, "localhost")
+        .body(Full::new(ok_payload.clone()))
+        .unwrap();
+    let (status, _, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, ok_payload);
+
+    // 2. Exceeds limit with Content-Length -> fast-path 413 Payload Too Large
+    let big_payload = Bytes::from(vec![b'B'; 2048]);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/echo-body")
+        .header(header::HOST, "localhost")
+        .body(Full::new(big_payload))
+        .unwrap();
+    let (status, _, _) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3. Exceeds limit with Transfer-Encoding: chunked (no Content-Length) -> streaming 413
+    let mut raw = TcpStream::connect(proxy.addr).await.unwrap();
+    let chunk = "C".repeat(1500);
+    let raw_req = format!(
+        "POST /echo-body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        chunk.len(),
+        chunk
+    );
+    raw.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut resp_bytes = Vec::new();
+    let _ = raw.read_to_end(&mut resp_bytes).await;
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 413"),
+        "expected HTTP/1.1 413 for oversized chunked body, got: {resp_str}"
+    );
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_id_preserves_and_generates_header() {
+    let up = spawn_echo_upstream("rid-up").await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+[server]
+listen = ["127.0.0.1:0"]
+request_id = true
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#
+    ))
+    .await;
+
+    // 1. Missing X-Request-Id -> generated 32-char hex forwarded to upstream and echoed on response
+    let req = Request::builder()
+        .uri("/headers")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, resp_headers, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let generated = resp_headers
+        .get("x-request-id")
+        .expect("response x-request-id")
+        .to_str()
+        .unwrap();
+    assert_eq!(generated.len(), 32);
+    let body_text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body_text.contains(&format!("x-request-id: {generated}")));
+
+    // 2. Existing X-Request-Id -> preserved verbatim
+    let req = Request::builder()
+        .uri("/headers")
+        .header(header::HOST, "localhost")
+        .header("x-request-id", "custom-trace-99")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, resp_headers, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp_headers.get("x-request-id").unwrap(), "custom-trace-99");
+    let body_text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(body_text.contains("x-request-id: custom-trace-99"));
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn idempotent_failover_retry_masks_dead_backend() {
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let healthy = spawn_echo_upstream("alive").await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+[server]
+listen = ["127.0.0.1:0"]
+[pool]
+connect_timeout_ms = 500
+max_retries = 1
+[[upstreams]]
+name = "pool"
+algorithm = "round_robin"
+passive_max_fails = 10
+targets = [
+    {{ address = "{dead_addr}" }},
+    {{ address = "{healthy}" }},
+]
+[[routes]]
+path_prefix = "/"
+upstream = "pool"
+"#
+    ))
+    .await;
+
+    // Even with passive_max_fails = 10 (dead backend still in rotation),
+    // every idempotent GET transparently retries onto the healthy backend.
+    for i in 0..6 {
+        let req = Request::builder()
+            .uri(format!("/item/{i}"))
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, body) = send_http(proxy.addr, req).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, format!("alive:/item/{i}").into_bytes());
+    }
+    assert!(
+        proxy.metrics.retries_total() >= 3,
+        "expected retries_total >= 3, got {}",
+        proxy.metrics.retries_total()
+    );
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn metrics_exposes_latency_histogram_when_enabled() {
+    let up = spawn_echo_upstream("hist").await;
+    let metrics = Metrics::with_latency_histogram(true);
+    let proxy = TestProxy::start_with_metrics(
+        &format!(
+            r#"
+[server]
+listen = ["127.0.0.1:0"]
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#
+        ),
+        metrics,
+    )
+    .await;
+
+    for _ in 0..3 {
+        let req = Request::builder()
+            .uri("/ping")
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, _) = send_http(proxy.addr, req).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let rendered = proxy.metrics.render_prometheus();
+    assert!(rendered.contains("dprx_request_duration_seconds_bucket{le=\"+Inf\"} 3"));
+    assert!(rendered.contains("dprx_request_duration_seconds_count 3"));
 
     proxy.shutdown().await;
 }

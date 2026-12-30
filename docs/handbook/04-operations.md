@@ -4,8 +4,8 @@
 
 | Signal | Action |
 | :--- | :--- |
-| `SIGTERM` / `SIGINT` | **Graceful shutdown:** closes listeners, stops accepting new connections, calls `graceful_shutdown()` on every active HTTP/1.1 connection, and waits up to `shutdown_timeout_secs`. |
-| `SIGHUP` | **Hot reload:** re-validates `dprx.toml` and publishes the new snapshot via `ArcSwap` without interrupting in-flight requests. |
+| `SIGTERM` / `SIGINT` | **Graceful shutdown:** closes HTTP and HTTPS listeners, stops accepting new connections, calls `graceful_shutdown()` on every active HTTP/1.1 and HTTP/2 connection, and waits up to `shutdown_timeout_secs`. |
+| `SIGHUP` | **Hot reload:** re-validates `dprx.toml`, reloads TLS PEM certificates/keys from disk, updates `[pool]` settings via `ReloadableClient`, and publishes the new snapshot via `ArcSwap` without interrupting in-flight requests. |
 
 ## Observability
 
@@ -13,19 +13,24 @@
 Controlled via `RUST_LOG`:
 - **Production / Benchmark:** `RUST_LOG=error` (zero log I/O on the hot path).
 - **Standard operation:** `RUST_LOG=info` (startup, reloads, health check state transitions, and shutdown).
-- **Debugging:** `RUST_LOG=debug` (individual upstream errors and upgrade events).
+- **Debugging:** `RUST_LOG=debug` (individual upstream errors, rejected connections, TLS handshake errors, and upgrade events).
 
 ### Prometheus Metrics (`metrics_listen`)
-When `metrics_listen = "127.0.0.1:9100"` is set, `dprx` exposes:
+When `metrics_listen = "127.0.0.1:9100"` is set, `dprx` enables the lock-free sharded latency histogram and exposes:
 - `GET /healthz` → `200 OK` (`ok\n`)
 - `GET /metrics` → Prometheus text exposition format:
   - `dprx_requests_total`
   - `dprx_responses_total{class="2xx"|"4xx"|"5xx"}`
   - `dprx_upstream_errors_total`
   - `dprx_upstream_timeouts_total`
+  - `dprx_retries_total`
+  - `dprx_rejected_connections_total`
   - `dprx_active_connections`
   - `dprx_upgrades_total`
+  - `dprx_tls_handshakes_total`
+  - `dprx_tls_handshake_errors_total`
   - `dprx_config_reloads_total`
+  - `dprx_request_duration_seconds_bucket` / `_sum` / `_count` (10 buckets from `0.5 ms` to `1 s` + `+Inf`)
 
 ## Recommended Linux Tuning
 

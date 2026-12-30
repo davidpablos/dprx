@@ -1,38 +1,41 @@
 # dprx
 
-High-performance HTTP/1.1 reverse proxy written in Rust on top of **Tokio** and **Hyper 1.x**, rebuilt from scratch after retiring the original `mio` + `fork()` prototype.
+High-performance HTTP/1.1 & HTTP/2 TLS reverse proxy written in Rust (`#![forbid(unsafe_code)]`) on top of **Tokio**, **Hyper 1.x**, and **`tokio-rustls`**, rebuilt from scratch after retiring the original `mio` + `fork()` prototype.
 
 ## Key Features
 
-- **Zero-copy streaming pipeline:** forwards requests and responses as streams (`hyper::body::Incoming`) with real backpressure and `O(1)` memory per request (`Either<TrackedIncoming, Full<Bytes>>`, no `BoxBody` allocation on the hot path).
+- **TLS termination & HTTP/2 (opt-in `[tls]`):** powered by `tokio-rustls` + `aws-lc-rs` (TLS 1.3 with post-quantum key exchange + TLS 1.2), automatic ALPN negotiation (`h2` and `http/1.1`), and zero-downtime PEM certificate rotation on `SIGHUP`. Omitting `[tls]` runs pure HTTP/1.1 with zero TLS overhead.
+- **Zero-copy streaming pipeline:** forwards requests and responses as streams (`hyper::body::Incoming`) with real backpressure, streaming `max_body_size` enforcement (`413 Payload Too Large`), and `O(1)` memory per request (`Either<TrackedIncoming, Full<Bytes>>`, no `BoxBody` allocation on the hot path).
 - **Dual execution model:**
   - `multi-thread` (Tokio work-stealing runtime with a shared upstream connection pool).
-  - `thread-per-core` (one `current_thread` runtime per worker thread, `SO_REUSEPORT`, and a thread-local upstream pool).
-- **HTTP compliance:** end-to-end Keep-Alive, hop-by-hop header stripping (RFC 9110 §7.6.1), `Forwarded` (RFC 7239), `X-Forwarded-*`, `Via`, and bidirectional tunneling for **WebSockets / `101 Switching Protocols`**.
-- **Fast routing:** virtual hosts (`Host` header) + radix tree (`matchit`) respecting segment boundaries and optional `strip_prefix`.
+  - `thread-per-core` (one `current_thread` runtime per worker thread, `SO_REUSEPORT`, automatic CPU core pinning via `core_affinity`, and a thread-local upstream pool).
+- **HTTP compliance:** end-to-end Keep-Alive, vectored writes (`writev`), hop-by-hop header stripping (RFC 9110 §7.6.1), `Forwarded` (RFC 7239), `X-Forwarded-*`, `Via`, opt-in `X-Request-Id` tracing, and bidirectional tunneling for **WebSockets / `101 Switching Protocols`**.
+- **Fast routing:** virtual hosts (`Host` header / HTTP/2 `:authority`) + radix tree (`matchit`) respecting segment boundaries and optional `strip_prefix`.
 - **Load balancing and resilience:**
   - Lock-free Round Robin.
   - **Smooth Weighted Round Robin (exact Nginx SWRR)** with a precomputed lock-free periodic schedule.
   - **Least Connections** with an RAII `Drop` guard tied to the response stream lifetime.
+  - **Cross-backend idempotent failover retries** (`pool.max_retries`) masking dead backends on `GET`/`HEAD`/`OPTIONS`/`PUT`/`DELETE` requests with empty bodies.
   - **Passive** health checks (temporary eviction and half-open recovery) and periodic background **active** health checks.
 - **Production operations:**
+  - Admission control via `server.max_connections` (`tokio::sync::Semaphore`) and streaming `server.max_body_size`.
   - Graceful shutdown on `SIGTERM`/`SIGINT` with a configurable drain timeout.
-  - Lock-free atomic hot reload on `SIGHUP` (`ArcSwap`).
-  - Optional Prometheus `/metrics` and `/healthz` endpoint.
+  - Lock-free atomic hot reload on `SIGHUP` (`ArcSwap`) covering routes, upstreams, TLS certificates, and `[pool]` settings (`ReloadableClient`).
+  - Optional Prometheus `/metrics` (counters + cache-line-sharded request latency histogram) and `/healthz` endpoint.
   - `mimalloc` global allocator enabled by default (disable with `--no-default-features` to compare against the system allocator).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    C["HTTP/1.1 Clients"] --> L["TCP Listeners (SO_REUSEPORT, backlog 4096, TCP_NODELAY)"]
-    L --> T["Tokio (multi-thread / thread-per-core)"]
-    T --> H["Hyper 1.x Streaming"]
-    H --> R["Router (Host + matchit)"]
-    R --> B["Balancer (RR / Smooth WRR / Least-Conn RAII)"]
-    B --> P["Hyper Keep-Alive Pool"]
+    C["HTTP/1.1 & HTTP/2 Clients"] --> L["TCP / TLS Listeners (SO_REUSEPORT, Semaphore, rustls ALPN)"]
+    L --> T["Tokio (multi-thread / thread-per-core + core pinning)"]
+    T --> H["Hyper 1.x Streaming + LimitedIncoming (413)"]
+    H --> R["Router (Host/:authority + matchit)"]
+    R --> B["Balancer (RR / Smooth WRR / Least-Conn RAII + Retries)"]
+    B --> P["ReloadableClient (Hyper Keep-Alive Pool)"]
     P --> U["Upstreams"]
-    CFG["dprx.toml + SIGHUP"] -. "ArcSwap (lock-free)" .-> R
+    CFG["dprx.toml + TLS Certs + SIGHUP"] -. "ArcSwap (lock-free)" .-> R
     HC["Active Health Checks"] -. "AtomicBool" .-> B
 ```
 
@@ -107,6 +110,7 @@ LOADGEN=dprx-loadgen ./benches/run_bench.sh
   - [ADR 0005: Dual Runtime Mode (`multi-thread` vs `thread-per-core`)](docs/adr/0005-multi-thread-vs-thread-per-core-reuseport.md)
   - [ADR 0006: Fair Nginx Benchmark Methodology](docs/adr/0006-fair-nginx-benchmark-methodology.md)
   - [ADR 0007: Hot-Path Optimizations (Zero-Alloc and Cache-Line Alignment)](docs/adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md)
+  - [ADR 0008: TLS Termination, HTTP/2 ALPN, and Production Hardening](docs/adr/0008-tls-http2-and-production-hardening.md)
 
 ## License
 

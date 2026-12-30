@@ -1,4 +1,4 @@
-//! Lock-free, cache-line-sharded Prometheus metrics and `/metrics` HTTP server.
+//! Lock-free, cache-line-sharded Prometheus metrics, latency histograms, and `/metrics` server.
 //!
 //! # Why sharding?
 //!
@@ -11,7 +11,8 @@
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Response, StatusCode, header};
@@ -25,6 +26,26 @@ use tracing::{error, info};
 /// Number of cache-line-aligned metric shards (power of two for cheap indexing).
 const NUM_SHARDS: usize = 16;
 
+/// Upper bounds in microseconds for the Prometheus request duration histogram.
+const LATENCY_BUCKETS_US: &[u64] = &[
+    500,       // 0.0005s (0.5ms)
+    1_000,     // 0.001s  (1ms)
+    5_000,     // 0.005s  (5ms)
+    10_000,    // 0.01s   (10ms)
+    25_000,    // 0.025s  (25ms)
+    50_000,    // 0.05s   (50ms)
+    100_000,   // 0.1s    (100ms)
+    250_000,   // 0.25s   (250ms)
+    500_000,   // 0.5s    (500ms)
+    1_000_000, // 1.0s    (1s)
+];
+
+const LATENCY_BUCKET_LABELS: &[&str] = &[
+    "0.0005", "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1",
+];
+
+const NUM_HIST_BUCKETS: usize = 11; // 10 finite bounds + +Inf
+
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -37,9 +58,8 @@ thread_local! {
 #[derive(Default)]
 struct CachePadded<T>(T);
 
-/// Per-shard request and error counters isolated on their own 64-byte cache line.
+/// Per-shard request, error, and latency histogram counters isolated on 64-byte cache lines.
 #[repr(align(64))]
-#[derive(Default)]
 struct MetricsShard {
     requests_total: AtomicU64,
     requests_2xx: AtomicU64,
@@ -47,7 +67,35 @@ struct MetricsShard {
     requests_5xx: AtomicU64,
     upstream_errors_total: AtomicU64,
     upstream_timeouts_total: AtomicU64,
+    retries_total: AtomicU64,
+    rejected_connections_total: AtomicU64,
     upgrades_total: AtomicU64,
+    tls_handshakes_total: AtomicU64,
+    tls_handshake_errors_total: AtomicU64,
+    latency_buckets: [AtomicU64; NUM_HIST_BUCKETS],
+    latency_sum_us: AtomicU64,
+    latency_count: AtomicU64,
+}
+
+impl Default for MetricsShard {
+    fn default() -> Self {
+        Self {
+            requests_total: AtomicU64::new(0),
+            requests_2xx: AtomicU64::new(0),
+            requests_4xx: AtomicU64::new(0),
+            requests_5xx: AtomicU64::new(0),
+            upstream_errors_total: AtomicU64::new(0),
+            upstream_timeouts_total: AtomicU64::new(0),
+            retries_total: AtomicU64::new(0),
+            rejected_connections_total: AtomicU64::new(0),
+            upgrades_total: AtomicU64::new(0),
+            tls_handshakes_total: AtomicU64::new(0),
+            tls_handshake_errors_total: AtomicU64::new(0),
+            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            latency_sum_us: AtomicU64::new(0),
+            latency_count: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Global proxy metrics container shared across all worker threads via `Arc`.
@@ -55,6 +103,8 @@ pub struct Metrics {
     shards: [MetricsShard; NUM_SHARDS],
     active_connections: CachePadded<AtomicI64>,
     config_reloads_total: CachePadded<AtomicU64>,
+    /// Gates `Instant::now()` latency sampling so benchmarks without `/metrics` pay zero timer overhead.
+    latency_enabled: AtomicBool,
 }
 
 impl Default for Metrics {
@@ -63,14 +113,12 @@ impl Default for Metrics {
             shards: std::array::from_fn(|_| MetricsShard::default()),
             active_connections: CachePadded(AtomicI64::new(0)),
             config_reloads_total: CachePadded(AtomicU64::new(0)),
+            latency_enabled: AtomicBool::new(false),
         }
     }
 }
 
 /// RAII guard that increments `active_connections` on creation and decrements on `Drop`.
-///
-/// Guarantees accurate connection accounting even when a connection task terminates
-/// early due to client disconnect or graceful shutdown timeout.
 pub struct ActiveConnectionGuard {
     metrics: Arc<Metrics>,
 }
@@ -99,12 +147,30 @@ struct AggregatedMetrics {
     requests_5xx: u64,
     upstream_errors_total: u64,
     upstream_timeouts_total: u64,
+    retries_total: u64,
+    rejected_connections_total: u64,
     upgrades_total: u64,
+    tls_handshakes_total: u64,
+    tls_handshake_errors_total: u64,
+    latency_buckets: [u64; NUM_HIST_BUCKETS],
+    latency_sum_us: u64,
+    latency_count: u64,
 }
 
 impl Metrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn with_latency_histogram(enabled: bool) -> Arc<Self> {
+        let m = Self::default();
+        m.latency_enabled.store(enabled, Ordering::Relaxed);
+        Arc::new(m)
+    }
+
+    #[inline]
+    pub fn latency_enabled(&self) -> bool {
+        self.latency_enabled.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -134,6 +200,19 @@ impl Metrics {
     }
 
     #[inline]
+    pub fn record_latency(&self, duration: Duration) {
+        let us = duration.as_micros() as u64;
+        let shard = self.current_shard();
+        let idx = LATENCY_BUCKETS_US
+            .iter()
+            .position(|&bound| us <= bound)
+            .unwrap_or(LATENCY_BUCKETS_US.len());
+        shard.latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
+        shard.latency_sum_us.fetch_add(us, Ordering::Relaxed);
+        shard.latency_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn inc_upstream_errors(&self) {
         self.current_shard()
             .upstream_errors_total
@@ -148,9 +227,37 @@ impl Metrics {
     }
 
     #[inline]
+    pub fn inc_retries(&self) {
+        self.current_shard()
+            .retries_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_rejected_connections(&self) {
+        self.current_shard()
+            .rejected_connections_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn inc_upgrades(&self) {
         self.current_shard()
             .upgrades_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_tls_handshakes(&self) {
+        self.current_shard()
+            .tls_handshakes_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_tls_handshake_errors(&self) {
+        self.current_shard()
+            .tls_handshake_errors_total
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -168,7 +275,22 @@ impl Metrics {
             total.requests_5xx += shard.requests_5xx.load(Ordering::Relaxed);
             total.upstream_errors_total += shard.upstream_errors_total.load(Ordering::Relaxed);
             total.upstream_timeouts_total += shard.upstream_timeouts_total.load(Ordering::Relaxed);
+            total.retries_total += shard.retries_total.load(Ordering::Relaxed);
+            total.rejected_connections_total +=
+                shard.rejected_connections_total.load(Ordering::Relaxed);
             total.upgrades_total += shard.upgrades_total.load(Ordering::Relaxed);
+            total.tls_handshakes_total += shard.tls_handshakes_total.load(Ordering::Relaxed);
+            total.tls_handshake_errors_total +=
+                shard.tls_handshake_errors_total.load(Ordering::Relaxed);
+            for (dst, src) in total
+                .latency_buckets
+                .iter_mut()
+                .zip(shard.latency_buckets.iter())
+            {
+                *dst += src.load(Ordering::Relaxed);
+            }
+            total.latency_sum_us += shard.latency_sum_us.load(Ordering::Relaxed);
+            total.latency_count += shard.latency_count.load(Ordering::Relaxed);
         }
         total
     }
@@ -180,6 +302,20 @@ impl Metrics {
             .sum()
     }
 
+    pub fn rejected_connections_total(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.rejected_connections_total.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub fn retries_total(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.retries_total.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn active_connections(&self) -> i64 {
         self.active_connections.0.load(Ordering::Relaxed)
     }
@@ -187,7 +323,7 @@ impl Metrics {
     /// Renders all metrics in Prometheus text exposition format (version 0.0.4).
     pub fn render_prometheus(&self) -> String {
         let agg = self.aggregate();
-        let mut out = String::with_capacity(768);
+        let mut out = String::with_capacity(1536);
         let _ = writeln!(
             out,
             "# HELP dprx_requests_total Total HTTP requests received.\n\
@@ -220,6 +356,20 @@ impl Metrics {
         );
         let _ = writeln!(
             out,
+            "# HELP dprx_retries_total Idempotent failover retries performed across upstream targets.\n\
+             # TYPE dprx_retries_total counter\n\
+             dprx_retries_total {}",
+            agg.retries_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP dprx_rejected_connections_total Client connections rejected by max_connections.\n\
+             # TYPE dprx_rejected_connections_total counter\n\
+             dprx_rejected_connections_total {}",
+            agg.rejected_connections_total
+        );
+        let _ = writeln!(
+            out,
             "# HELP dprx_active_connections Currently open client TCP connections.\n\
              # TYPE dprx_active_connections gauge\n\
              dprx_active_connections {}",
@@ -234,10 +384,47 @@ impl Metrics {
         );
         let _ = writeln!(
             out,
+            "# HELP dprx_tls_handshakes_total Successful TLS handshakes completed.\n\
+             # TYPE dprx_tls_handshakes_total counter\n\
+             dprx_tls_handshakes_total {}",
+            agg.tls_handshakes_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP dprx_tls_handshake_errors_total Failed TLS handshakes.\n\
+             # TYPE dprx_tls_handshake_errors_total counter\n\
+             dprx_tls_handshake_errors_total {}",
+            agg.tls_handshake_errors_total
+        );
+        let _ = writeln!(
+            out,
             "# HELP dprx_config_reloads_total Successful SIGHUP hot configuration reloads.\n\
              # TYPE dprx_config_reloads_total counter\n\
              dprx_config_reloads_total {}",
             self.config_reloads_total.0.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dprx_request_duration_seconds End-to-end upstream response header latency.\n\
+             # TYPE dprx_request_duration_seconds histogram"
+        );
+        let mut cumulative = 0u64;
+        for (idx, label) in LATENCY_BUCKET_LABELS.iter().enumerate() {
+            cumulative += agg.latency_buckets[idx];
+            let _ = writeln!(
+                out,
+                "dprx_request_duration_seconds_bucket{{le=\"{label}\"}} {cumulative}"
+            );
+        }
+        cumulative += agg.latency_buckets[LATENCY_BUCKETS_US.len()];
+        let _ = writeln!(
+            out,
+            "dprx_request_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}\n\
+             dprx_request_duration_seconds_sum {:.6}\n\
+             dprx_request_duration_seconds_count {}",
+            agg.latency_sum_us as f64 / 1_000_000.0,
+            agg.latency_count
         );
         out
     }
@@ -326,7 +513,7 @@ mod tests {
 
     #[test]
     fn sharded_metrics_aggregate_accurately_across_threads() {
-        let metrics = Metrics::new();
+        let metrics = Metrics::with_latency_histogram(true);
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let m = Arc::clone(&metrics);
@@ -334,6 +521,7 @@ mod tests {
                     for _ in 0..500 {
                         m.inc_requests();
                         m.record_status(StatusCode::OK);
+                        m.record_latency(Duration::from_micros(750));
                     }
                     m.inc_upstream_errors();
                 })
@@ -349,5 +537,8 @@ mod tests {
         assert!(rendered.contains("dprx_requests_total 4000"));
         assert!(rendered.contains("dprx_responses_total{class=\"2xx\"} 4000"));
         assert!(rendered.contains("dprx_upstream_errors_total 8"));
+        assert!(rendered.contains("dprx_request_duration_seconds_bucket{le=\"0.0005\"} 0"));
+        assert!(rendered.contains("dprx_request_duration_seconds_bucket{le=\"0.001\"} 4000"));
+        assert!(rendered.contains("dprx_request_duration_seconds_count 4000"));
     }
 }
