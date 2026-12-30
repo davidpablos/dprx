@@ -1,30 +1,30 @@
-# ADR 0003: Hot reload sin bloqueos mediante `ArcSwap` y `SIGHUP`
+# ADR 0003: Lock-Free Hot Reload with `ArcSwap` and `SIGHUP`
 
-- **Estado:** Aceptada
-- **Fecha:** 2026-12-30
+- **Status:** Accepted
+- **Date:** 2026-12-30
 
-## Contexto
+## Context
 
-Un reverse proxy debe permitir cambiar rutas, upstreams o pesos sin tirar conexiones activas ni reiniciar el proceso. Si la tabla de routing y los balanceadores se protegen con `std::sync::RwLock` o `tokio::sync::RwLock`, **cada petición entrante** toca el contador atómico de lectura de un mismo lock global, provocando *cache-line bouncing* entre núcleos en sistemas multi-core.
+A reverse proxy should allow changing routes, upstreams, or weights without dropping active connections or restarting the process. If the routing table and load balancers sit behind `std::sync::RwLock` or `tokio::sync::RwLock`, **every incoming request** touches the shared reader atomic counter on the same lock, causing cache-line bouncing across cores on multi-core hosts.
 
-## Decisión
+## Decision
 
-Encapsular la configuración ejecutable (`Router`, balanceadores, `request_timeout`, `add_forwarded_headers` y canal de parada de *health checks*) en un snapshot inmutable `AppState`, publicado en un `Arc<ArcSwap<AppState>>`:
+Wrap all executable configuration (`Router`, load balancers, `request_timeout`, `add_forwarded_headers`, and the active health-checker shutdown channel) inside an immutable `AppState` snapshot stored in `Arc<ArcSwap<AppState>>`:
 
-1. **Lectura en el *hot path*:** `let snapshot = state.load();` — sin locks, sin contención de escritura y sin riesgo de *writer starvation*.
-2. **Recarga atómica en `SIGHUP`:**
-   - Leer y parsear el nuevo `dprx.toml`.
-   - Ejecutar `Config::validate()`. Si falla, se loguea el error y el snapshot anterior permanece intacto.
-   - Construir el nuevo `AppState` (incluyendo sus tareas de *health check* activo).
-   - Ejecutar `state.store(Arc::new(new_state))`.
-3. **Limpieza automática en `Drop`:** cuando las últimas peticiones en vuelo sueltan su referencia al `AppState` antiguo, su `impl Drop` envía señal `true` por `watch::Sender<bool>` para detener limpiamente los *health checkers* obsoletos.
+1. **Hot-path reads:** `let snapshot = state.load();` — lock-free, no write contention, and no writer starvation.
+2. **Atomic reload on `SIGHUP`:**
+   - Read and parse the updated `dprx.toml`.
+   - Run `Config::validate()`. On failure, log the error and leave the previous snapshot intact.
+   - Build the new `AppState` (including its active health-check tasks).
+   - Call `state.store(Arc::new(new_state))`.
+3. **Automatic cleanup on `Drop`:** when the last in-flight request releases its reference to the old `AppState`, `impl Drop` sends `true` on `watch::Sender<bool>` to shut down obsolete health checkers cleanly.
 
-## Alternativas consideradas
+## Alternatives Considered
 
-- **`RwLock<AppState>`:** contención medible en líneas de caché a altos RPS (>100k req/s) en múltiples núcleos.
-- **Reinicio de proceso con paso de sockets (`SCM_RIGHTS`):** excelente para actualizar el binario, pero innecesariamente complejo solo para recargar configuración.
+- **`RwLock<AppState>`:** measurable cache-line contention at high RPS (>100k req/s) across multiple cores.
+- **Process restart with socket passing (`SCM_RIGHTS`):** great for zero-downtime binary upgrades, but unnecessarily complex for configuration reloads alone.
 
-## Consecuencias
+## Consequences
 
-- **Positivas:** recargas atómicas con impacto cero en latencia p99, imposibilidad de estados inconsistentes a mitad de recarga y liberación limpia de tareas de fondo.
-- **Negativas:** durante el instante de la recarga coexisten en RAM el snapshot antiguo y el nuevo (insignificante para configuraciones de proxy).
+- **Positive:** atomic reloads with zero p99 latency impact, no possibility of torn state mid-reload, and clean shutdown of background tasks.
+- **Negative:** old and new snapshots coexist briefly in RAM during a reload (negligible for proxy configurations).

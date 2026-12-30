@@ -1,24 +1,24 @@
 # Architecture Decision Records (ADR)
 
-Este directorio documenta las decisiones arquitectónicas clave de **`dprx`**, el contexto en el que se tomaron, las alternativas descartadas y sus consecuencias técnicas.
+This directory documents the key architectural decisions behind **`dprx`**, the context in which they were made, the alternatives considered, and their technical trade-offs.
 
-## Índice
+## Index
 
-| ID | Título | Estado | Fecha |
+| ID | Title | Status | Date |
 | :--- | :--- | :--- | :--- |
-| [0001](0001-tokio-hyper-over-mio-fork.md) | Sustituir `mio` + `nix::fork()` por `tokio` + `hyper` 1.x | Aceptada | 2026-12-30 |
-| [0002](0002-streaming-zero-copy-proxy-pipeline.md) | Pipeline HTTP streaming con `Either<TrackedIncoming, Full<Bytes>>` | Aceptada | 2026-12-30 |
-| [0003](0003-lock-free-hot-reload-with-arc-swap.md) | Hot reload sin bloqueos mediante `ArcSwap` y `SIGHUP` | Aceptada | 2026-12-30 |
-| [0004](0004-load-balancing-swrr-and-raii-least-conn.md) | Smooth WRR precomputado lock-free y Least Connections con RAII `Drop` | Aceptada | 2026-12-30 |
-| [0005](0005-multi-thread-vs-thread-per-core-reuseport.md) | Doble modo de ejecución: `multi-thread` vs `thread-per-core` (`SO_REUSEPORT`) | Aceptada | 2026-12-30 |
-| [0006](0006-fair-nginx-benchmark-methodology.md) | Metodología de benchmark justo frente a Nginx | Aceptada | 2026-12-30 |
-| [0007](0007-hot-path-zero-alloc-and-cache-line-optimization.md) | Optimizaciones del *hot path* (zero-alloc y alineación de línea de caché) | Aceptada | 2026-12-30 |
+| [0001](0001-tokio-hyper-over-mio-fork.md) | Replace `mio` + `nix::fork()` with `tokio` + `hyper` 1.x | Accepted | 2026-12-30 |
+| [0002](0002-streaming-zero-copy-proxy-pipeline.md) | Streaming HTTP Pipeline with `Either<TrackedIncoming, Full<Bytes>>` | Accepted | 2026-12-30 |
+| [0003](0003-lock-free-hot-reload-with-arc-swap.md) | Lock-Free Hot Reload with `ArcSwap` and `SIGHUP` | Accepted | 2026-12-30 |
+| [0004](0004-load-balancing-swrr-and-raii-least-conn.md) | Precomputed Lock-Free Smooth WRR and RAII Least Connections | Accepted | 2026-12-30 |
+| [0005](0005-multi-thread-vs-thread-per-core-reuseport.md) | Dual Runtime Mode: `multi-thread` vs `thread-per-core` (`SO_REUSEPORT`) | Accepted | 2026-12-30 |
+| [0006](0006-fair-nginx-benchmark-methodology.md) | Fair Nginx Benchmark Methodology | Accepted | 2026-12-30 |
+| [0007](0007-hot-path-zero-alloc-and-cache-line-optimization.md) | Hot-Path Optimizations (Zero-Alloc and Cache-Line Alignment) | Accepted | 2026-12-30 |
 
-## Formato
+## Format
 
-Cada ADR sigue un formato ligero inspirado en MADR / Nygard:
-- **Estado**: Propuesta | Aceptada | Reemplazada | Deprecada
-- **Contexto**: Qué problema motivó la decisión.
-- **Decisión**: Qué arquitectura o herramienta se eligió.
-- **Alternativas consideradas**: Por qué se descartaron otras opciones.
-- **Consecuencias**: Beneficios, compromisos y riesgos conocidos.
+Each ADR follows a lightweight MADR / Nygard structure:
+- **Status**: Proposed | Accepted | Superseded | Deprecated
+- **Context**: What problem motivated the decision.
+- **Decision**: What architecture or tool was chosen.
+- **Alternatives Considered**: Why other options were rejected.
+- **Consequences**: Benefits, trade-offs, and known risks.

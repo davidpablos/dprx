@@ -246,7 +246,7 @@ start_upstreams
 
 OUT_MD="${RESULTS_DIR}/latest.md"
 {
-    echo "| Escenario | Proxy | req/s | MB/s | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Errors | RSS |"
+    echo "| Scenario | Proxy | req/s | MB/s | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Errors | RSS |"
     echo "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
 } > "${OUT_MD}"
 

@@ -1,31 +1,31 @@
-# ADR 0005: Doble modo de ejecución (`multi-thread` vs `thread-per-core`)
+# ADR 0005: Dual Runtime Mode (`multi-thread` vs `thread-per-core`)
 
-- **Estado:** Aceptada
-- **Fecha:** 2026-12-30
+- **Status:** Accepted
+- **Date:** 2026-12-30
 
-## Contexto
+## Context
 
-Los proxies en Rust suelen usar el scheduler *work-stealing* multi-hilo de Tokio. Aunque es muy equilibrado para cargas heterogéneas, bajo micro-requests sintéticos a muy altos RPS puede existir contención en la cola de tareas y en el pool de conexiones keep-alive compartido entre hilos.
+Rust proxies typically run on Tokio's multi-threaded work-stealing scheduler. While well-balanced for heterogeneous workloads, under synthetic micro-requests at very high RPS there can be contention in the shared task queue and the shared upstream keep-alive connection pool.
 
-Nginx, en contraste, opera con un modelo *event-loop por proceso* (*shared-nothing*): cada worker acepta sus propias conexiones con `SO_REUSEPORT` y mantiene su propio pool de sockets hacia el upstream sin compartir estado mutable.
+Nginx, by contrast, runs a shared-nothing event-loop-per-process model: each worker accepts its own connections via `SO_REUSEPORT` and owns its own upstream socket pool without sharing mutable state.
 
-## Decisión
+## Decision
 
-Soportar ambos modelos desde el mismo binario mediante `--runtime`:
+Support both execution models in the same binary via `--runtime`:
 
-- **`multi-thread` (por defecto):** un único runtime Tokio multi-hilo con `worker_threads(N)` y un único pool compartido de clientes `hyper-util`. Ideal para cargas heterogéneas y máxima eficiencia de conexiones keep-alive cuando hay pocos clientes por núcleo.
-- **`thread-per-core`:** `N` hilos de SO independientes, cada uno con:
-  - Su propio runtime `tokio::runtime::Builder::new_current_thread()`.
-  - Sus propios sockets de escucha con `SO_REUSEPORT`.
-  - Su propio pool `ProxyClient` **thread-local** (cero contención entre núcleos).
-  - Lectura lock-free del mismo `Arc<ArcSwap<AppState>>` gestionado por un coordinador ligero de señales y métricas.
+- **`multi-thread` (default):** a single Tokio multi-threaded runtime with `worker_threads(N)` and a shared `hyper-util` client pool. Best for mixed workloads and maximum keep-alive reuse when there are few clients per core.
+- **`thread-per-core`:** `N` independent OS threads, each owning:
+  - Its own `tokio::runtime::Builder::new_current_thread()` runtime.
+  - Its own `SO_REUSEPORT` listening sockets.
+  - Its own **thread-local** `ProxyClient` pool (zero cross-core contention).
+  - Lock-free reads from the same `Arc<ArcSwap<AppState>>` managed by a lightweight coordinator for signals and metrics.
 
-## Alternativas consideradas
+## Alternatives Considered
 
-- **Mantener únicamente `multi-thread`:** habría impedido medir y aprovechar el aislamiento *shared-nothing* frente a Nginx.
-- **Mantener únicamente `thread-per-core`:** si un cliente abre pocas conexiones de larga duración o el tráfico está muy desbalanceado, algunos núcleos pueden quedar ociosos mientras otros se saturan.
+- **`multi-thread` only:** would prevent measuring and leveraging shared-nothing isolation against Nginx.
+- **`thread-per-core` only:** if clients hold few long-lived connections or traffic is skewed, some cores can idle while others saturate.
 
-## Consecuencias
+## Consequences
 
-- **Positivas:** permite elegir el modelo óptimo según el tipo de carga y comparar ambos directamente contra Nginx en la suite de benchmarks.
-- **Negativas:** en `thread-per-core`, cada hilo mantiene su propio pool upstream, por lo que el límite global máximo de conexiones *idle* hacia un host es `workers * max_idle_per_host`.
+- **Positive:** lets operators choose the optimal model per workload and compare both directly against Nginx in the benchmark suite.
+- **Negative:** in `thread-per-core`, each thread maintains its own upstream pool, so the global maximum idle connections per host is `workers * max_idle_per_host`.

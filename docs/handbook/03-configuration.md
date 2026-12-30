@@ -1,60 +1,60 @@
-# 03. Referencia de Configuración (`dprx.toml`)
+# 03. Configuration Reference (`dprx.toml`)
 
-Puedes validar cualquier fichero sin arrancar el servidor:
+You can validate any configuration file without starting the server:
 
 ```bash
 dprx --validate -c dprx.toml
 ```
 
-Ver el ejemplo completo en [`dprx.example.toml`](../../dprx.example.toml).
+See the full annotated example in [`dprx.example.toml`](../../dprx.example.toml).
 
 ## `[server]`
 
-| Campo | Tipo | Por defecto | Descripción |
+| Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `listen` | `Vec<SocketAddr>` | *(obligatorio)* | Lista de direcciones IPv4 o IPv6 donde escuchar (p. ej. `["0.0.0.0:8080", "[::]:8080"]`). |
-| `workers` | `Option<usize>` | Núcleos CPU | Número de hilos de ejecución (sobrescribible con `--workers`). |
-| `runtime` | `string` | `"multi-thread"` | `"multi-thread"` o `"thread-per-core"` (sobrescribible con `--runtime`). |
-| `backlog` | `u32` | `4096` | Tamaño de la cola de conexiones TCP pendientes (`listen(backlog)`). |
-| `shutdown_timeout_secs` | `u64` | `30` | Tiempo máximo esperando a que drenen las peticiones activas en `SIGTERM`/`SIGINT`. |
-| `header_read_timeout_secs` | `u64` | `15` | Tiempo máximo para recibir las cabeceras HTTP de una petición. |
-| `metrics_listen` | `Option<SocketAddr>` | `None` | Dirección opcional para exponer `/metrics` (Prometheus) y `/healthz`. |
-| `add_forwarded_headers` | `bool` | `true` | Añade `Forwarded` (RFC 7239), `X-Forwarded-*` y `Via: 1.1 dprx`. |
+| `listen` | `Vec<SocketAddr>` | *(required)* | List of IPv4 or IPv6 listen addresses (e.g. `["0.0.0.0:8080", "[::]:8080"]`). |
+| `workers` | `Option<usize>` | CPU cores | Number of worker threads (overridable via `--workers`). |
+| `runtime` | `string` | `"multi-thread"` | `"multi-thread"` or `"thread-per-core"` (overridable via `--runtime`). |
+| `backlog` | `u32` | `4096` | Pending TCP connection queue size (`listen(backlog)`). |
+| `shutdown_timeout_secs` | `u64` | `30` | Maximum time to wait for in-flight requests to drain on `SIGTERM`/`SIGINT`. |
+| `header_read_timeout_secs` | `u64` | `15` | Maximum time allowed to receive HTTP request headers. |
+| `metrics_listen` | `Option<SocketAddr>` | `None` | Optional listen address exposing Prometheus `/metrics` and `/healthz`. |
+| `add_forwarded_headers` | `bool` | `true` | Appends `Forwarded` (RFC 7239), `X-Forwarded-*`, and `Via: 1.1 dprx`. |
 
 ## `[pool]`
 
-| Campo | Tipo | Por defecto | Descripción |
+| Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `idle_timeout_secs` | `u64` | `90` | Tiempo de vida de conexiones keep-alive inactivas hacia el upstream. |
-| `max_idle_per_host` | `usize` | `256` | Máximo de conexiones inactivas en pool por backend (por hilo en `thread-per-core`). |
-| `connect_timeout_ms` | `u64` | `3000` | Timeout TCP al conectar con el upstream. |
-| `request_timeout_ms` | `u64` | `30000` | Timeout esperando las cabeceras de respuesta del upstream (`504`). |
+| `idle_timeout_secs` | `u64` | `90` | Lifetime of idle keep-alive connections toward upstreams. |
+| `max_idle_per_host` | `usize` | `256` | Maximum idle pooled connections per upstream host (per thread in `thread-per-core`). |
+| `connect_timeout_ms` | `u64` | `3000` | Upstream TCP connect timeout. |
+| `request_timeout_ms` | `u64` | `30000` | Timeout waiting for upstream response headers (`504`). |
 
 ## `[[upstreams]]`
 
-| Campo | Tipo | Por defecto | Descripción |
+| Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `name` | `string` | *(obligatorio)* | Identificador único referenciado desde `[[routes]]`. |
-| `algorithm` | `string` | `"round_robin"` | `"round_robin"`, `"weighted_round_robin"` (Nginx SWRR) o `"least_connections"`. |
-| `targets` | `array` | *(obligatorio)* | Lista de `{ address = "host:port", weight = 1 }`. |
-| `passive_max_fails` | `u32` | `3` | Fallos consecutivos para expulsar temporalmente un target (`0` desactiva). |
-| `passive_fail_timeout_secs` | `u64` | `10` | Segundos de cuarentena antes de re-admitir el target (*half-open*). |
-| `health_check` | `table` | `None` | Health check activo opcional: `path`, `interval_secs`, `timeout_ms`, `unhealthy_threshold`, `healthy_threshold`. |
+| `name` | `string` | *(required)* | Unique identifier referenced by `[[routes]]`. |
+| `algorithm` | `string` | `"round_robin"` | `"round_robin"`, `"weighted_round_robin"` (Nginx SWRR), or `"least_connections"`. |
+| `targets` | `array` | *(required)* | List of `{ address = "host:port", weight = 1 }`. |
+| `passive_max_fails` | `u32` | `3` | Consecutive failures before temporarily evicting a target (`0` disables). |
+| `passive_fail_timeout_secs` | `u64` | `10` | Quarantine seconds before re-admitting the target (half-open recovery). |
+| `health_check` | `table` | `None` | Optional active health check: `path`, `interval_secs`, `timeout_ms`, `unhealthy_threshold`, `healthy_threshold`. |
 
 ## `[[routes]]`
 
-| Campo | Tipo | Por defecto | Descripción |
+| Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `host` | `Option<string>` | `None` | Virtual host opcional (case-insensitive, sin puerto). Si se omite, aplica como ruta global. |
-| `path_prefix` | `string` | *(obligatorio)* | Prefijo de ruta que debe empezar por `/`. Respeta fronteras de segmento (`/api` coincide con `/api` y `/api/users`, **no** con `/apiv2`). |
-| `upstream` | `string` | *(obligatorio)* | Nombre del upstream destino. |
-| `strip_prefix` | `bool` | `false` | Elimina `path_prefix` de la URI antes de reenviar al upstream. |
-| `preserve_host` | `bool` | `false` | Mantiene la cabecera `Host` original del cliente en vez de sustituirla por la del backend. |
+| `host` | `Option<string>` | `None` | Optional virtual host (case-insensitive, port stripped). Omit for global default routing. |
+| `path_prefix` | `string` | *(required)* | Path prefix starting with `/`. Respects segment boundaries (`/api` matches `/api` and `/api/users`, **not** `/apiv2`). |
+| `upstream` | `string` | *(required)* | Target upstream name. |
+| `strip_prefix` | `bool` | `false` | Strips `path_prefix` from the URI before forwarding upstream. |
+| `preserve_host` | `bool` | `false` | Keeps the client's original `Host` header instead of rewriting it to the backend address. |
 
-## Recarga en caliente (`SIGHUP`)
+## Hot Reload (`SIGHUP`)
 
 ```bash
 kill -HUP $(pidof dprx)
 ```
 
-`dprx` relee, parsea y valida el fichero. Si es válido, intercambia el estado atómicamente con `ArcSwap`. Si hay cualquier error de sintaxis o validación, registra el error en el log y **conserva intacta la configuración anterior**.
+`dprx` re-reads, parses, and validates the file. If valid, it atomically swaps the runtime snapshot via `ArcSwap`. If parsing or validation fails, it logs the error and **keeps the previous configuration intact**.

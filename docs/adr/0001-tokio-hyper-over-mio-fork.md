@@ -1,31 +1,31 @@
-# ADR 0001: Sustituir `mio` + `nix::fork()` por `tokio` + `hyper` 1.x
+# ADR 0001: Replace `mio` + `nix::fork()` with `tokio` + `hyper` 1.x
 
-- **Estado:** Aceptada
-- **Fecha:** 2026-12-30
+- **Status:** Accepted
+- **Date:** 2026-12-30
 
-## Contexto
+## Context
 
-La primera versión de `dprx` (commit `c01071d`) imitaba literalmente el modelo de procesos de Nginx de 2004 usando `mio` (`EPOLLET`), `nix::unistd::fork()` y `socket2::set_reuse_address(true)`.
+The first version of `dprx` (commit `c01071d`) literally mimicked Nginx's 2004 multi-process model using `mio` (`EPOLLET`), `nix::unistd::fork()`, and `socket2::set_reuse_address(true)`.
 
-La auditoría de esa base identificó problemas estructurales severos:
-1. **Riesgo de `unsafe { fork() }`:** en C `fork()` aislaba fallos de memoria (segfaults). En Rust (*memory-safe*) no aporta esa ventaja y, en cambio, introduce riesgo real de *deadlocks* si cualquier dependencia ha creado hilos antes del `fork()`.
-2. **Thundering herd y fuga de descriptores:** todos los hijos compartían un mismo socket sin `SO_REUSEPORT`, con `listen(128)`, `try_clone()` innecesario y sin `waitpid()` (procesos zombie) ni manejo de señales.
-3. **Bugs de protocolo e I/O en `mio`:** lecturas únicas de 512 bytes en modo edge-triggered, `write_all(...).ok()` sobre sockets no bloqueantes, colisión de `Token` tras 1024 conexiones, sin HTTP keep-alive, `println!` síncrono en el *hot path* y múltiples `.unwrap()`.
+An audit of that codebase uncovered severe structural issues:
+1. **`unsafe { fork() }` hazards:** in C, `fork()` isolated memory crashes (segfaults). In memory-safe Rust it brings no such benefit and instead introduces real deadlock risks if any dependency spawned threads prior to `fork()`.
+2. **Thundering herd and FD leaks:** all children shared a single listening socket without `SO_REUSEPORT`, with `listen(128)`, an unnecessary `try_clone()`, no `waitpid()` (zombie processes), and no signal handling.
+3. **Protocol and I/O bugs in `mio`:** single 512-byte reads in edge-triggered mode, `write_all(...).ok()` on non-blocking sockets, `Token` collisions after 1024 connections, no HTTP keep-alive, synchronous `println!` on the hot path, and multiple `.unwrap()` calls.
 
-## Decisión
+## Decision
 
-Demoler por completo `src/process/*` y reconstruir `dprx` sobre:
-- **`tokio`** como runtime asíncrono (que internamente usa `mio`).
-- **`hyper` 1.x** + **`hyper-util`** para servidor HTTP/1.1 con *keep-alive*, *upgrades* (`101 Switching Protocols`) y pool de clientes upstream.
-- **`socket2`** para configuración de listeners IPv4/IPv6 con `SO_REUSEADDR`, `SO_REUSEPORT`, `backlog` configurable (4096 por defecto) y `TCP_NODELAY`.
+Demolish `src/process/*` completely and rebuild `dprx` on:
+- **`tokio`** as the asynchronous runtime (which uses `mio` internally).
+- **`hyper` 1.x** + **`hyper-util`** for HTTP/1.1 serving with keep-alive, upgrades (`101 Switching Protocols`), and upstream connection pooling.
+- **`socket2`** for IPv4/IPv6 listeners with `SO_REUSEADDR`, `SO_REUSEPORT`, configurable `backlog` (4096 default), and `TCP_NODELAY`.
 
-## Alternativas consideradas
+## Alternatives Considered
 
-- **Corregir la implementación con `mio`:** obligaría a reimplementar un parser HTTP/1.1 completo (chunked encoding, protección frente a *request smuggling*), backpressure, pools de conexiones, timeouts y DNS asíncrono. Esfuerzo desproporcionado y propenso a vulnerabilidades.
-- **Usar `pingora` (Cloudflare):** es un framework de proxy ya resuelto. Ahorra código, pero oculta las piezas fundamentales que `dprx` quiere implementar y entender (routing, load balancing, manejo de headers RFC, hot reload y graceful shutdown).
-- **Usar `monoio` / `compio` (`io_uring`):** excelente techo teórico en Linux moderno, pero ecosistema HTTP/1.1 menos maduro que Hyper 1.x y mayor fricción de mantenimiento.
+- **Fixing the `mio` implementation:** would require reimplementing a complete HTTP/1.1 parser (chunked encoding, request smuggling defenses), backpressure, connection pools, timeouts, and async DNS. Disproportionate effort and high bug risk.
+- **Using `pingora` (Cloudflare):** a complete proxy framework out of the box. Saves code, but hides the core building blocks `dprx` aims to implement and teach (routing, load balancing, RFC header handling, hot reload, graceful shutdown).
+- **Using `monoio` / `compio` (`io_uring`):** higher theoretical ceiling on modern Linux, but a less mature HTTP/1.1 ecosystem than Hyper 1.x and higher maintenance friction.
 
-## Consecuencias
+## Consequences
 
-- **Positivas:** seguridad de protocolo auditada, HTTP keep-alive y streaming con backpressure real, compatibilidad futura directa con HTTP/2 y TLS (`tokio-rustls`), y código idiomático sin `unsafe`.
-- **Negativas:** ligeramente más dependencias en tiempo de compilación frente a `mio` puro; mitigado con un perfil `release` agresivo (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`).
+- **Positive:** battle-tested protocol safety, real HTTP keep-alive and backpressured streaming, clean path to HTTP/2 and TLS (`tokio-rustls`), and idiomatic safe Rust (no `unsafe`).
+- **Negative:** slightly more compile-time dependencies than raw `mio`; mitigated with an aggressive release profile (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`).

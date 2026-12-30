@@ -1,4 +1,4 @@
-| Escenario | Proxy | req/s | MB/s | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Errors | RSS |
+| Scenario | Proxy | req/s | MB/s | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Errors | RSS |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `small-c64` | `dprx-mt` | 210,927 | 25.8 | 0.300 | 0.417 | 0.478 | 0.744 | 0 | 21.2MB |
 | `small-c256` | `dprx-mt` | 220,267 | 26.9 | 1.159 | 1.621 | 1.849 | 2.120 | 0 | 32.9MB |

@@ -1,50 +1,50 @@
-# 02. Conceptos de Rust aplicados en `dprx`
+# 02. Rust Concepts Used in `dprx`
 
-Si vienes de otro lenguaje (o estás aprendiendo Rust), esta guía mapea cada patrón real de `dprx` con el problema de rendimiento o seguridad que resuelve.
+If you come from another language (or are still learning Rust), this guide maps each pattern used in `dprx` to the performance or safety problem it solves.
 
-## 1. `async/await` y tareas ligeras (Tokio)
+## 1. `async/await` and Lightweight Tasks (Tokio)
 
-A diferencia de crear un hilo de SO por conexión, `tokio::spawn` lanza una tarea (*green thread*) de pocos cientos de bytes. Cuando una conexión espera datos de red (`read`/`write`), la tarea cede el hilo al runtime para que atienda otras miles de conexiones.
+Instead of spawning one OS thread per connection, `tokio::spawn` creates a lightweight task (a few hundred bytes). Whenever a connection waits on network I/O (`read`/`write`), the task yields the thread back to the runtime so it can serve thousands of other connections.
 
-- Dónde verlo: [`src/server/mod.rs`](../../src/server/mod.rs) y [`src/proxy/upgrade.rs`](../../src/proxy/upgrade.rs).
+- See: [`src/server/mod.rs`](../../src/server/mod.rs) and [`src/proxy/upgrade.rs`](../../src/proxy/upgrade.rs).
 
-## 2. `Arc<T>` y los traits `Send + Sync`
+## 2. `Arc<T>` and the `Send + Sync` Traits
 
-`Arc` (*Atomic Reference Counted*) permite compartir datos inmutables entre hilos de forma segura y sin copias. El compilador solo permite cruzar hilos si el tipo implementa `Send` (puede moverse a otro hilo) y `Sync` (puede compartirse por referencia `&T`).
+`Arc` (*Atomic Reference Counted*) allows sharing immutable data across threads safely without copying. The compiler only permits values to cross threads when they implement `Send` (safe to move to another thread) and `Sync` (safe to share by reference `&T`).
 
-- Dónde verlo: `Arc<Metrics>`, `Arc<Backend>`, `Arc<dyn LoadBalancer>`.
+- See: `Arc<Metrics>`, `Arc<Backend>`, `Arc<dyn LoadBalancer>`, `Arc<ProxyContext>`.
 
-## 3. Patrón RAII y el trait `Drop`
+## 3. RAII and the `Drop` Trait
 
-En Rust no hace falta recordar `finally { decrement(); }`. Cuando un valor sale de ámbito (por retorno normal, error `?` o cancelación de un *future* asíncrono), Rust ejecuta automáticamente su método `Drop::drop`.
+In Rust you don't need to remember `finally { decrement(); }`. When a value goes out of scope (via normal return, `?` error propagation, or cancellation of an async future), Rust automatically runs `Drop::drop`.
 
-En `dprx` lo usamos en tres sitios clave:
-1. **`Selection` (`src/balancer/mod.rs`):** en modo `tracked` (`LeastConnections`), incrementa `active_conns` al elegir backend y lo decrementa siempre al terminar el streaming o el túnel WebSocket.
-2. **`ActiveConnectionGuard` (`src/metrics/mod.rs`):** mantiene el gauge `dprx_active_connections` exacto.
-3. **`impl Drop for AppState` (`src/config/reload.rs`):** cuando una recarga `SIGHUP` reemplaza la configuración antigua y termina la última petición en vuelo de ese snapshot, automáticamente avisa a los *health checkers* antiguos que se detengan.
+`dprx` uses this in three key places:
+1. **`Selection` (`src/balancer/mod.rs`):** when `tracked == true` (`LeastConnections`), it increments `active_conns` on acquisition and always decrements it when the response stream or WebSocket tunnel finishes.
+2. **`ActiveConnectionGuard` (`src/metrics/mod.rs`):** keeps the `dprx_active_connections` gauge accurate.
+3. **`impl Drop for AppState` (`src/config/reload.rs`):** once a `SIGHUP` reload swaps in a new configuration and the last in-flight request using the old snapshot finishes, dropping the old `AppState` automatically signals its background health checkers to exit.
 
 ## 4. `ArcSwap` vs `RwLock`
 
-Un `RwLock` obliga a cada lector a modificar un contador compartido de lectores; en 4–16 núcleos a cientos de miles de RPS, esa línea de caché rebota constantemente entre CPUs (*cache-line bouncing*). `ArcSwap<AppState>` permite leer el snapshot actual con una operación casi gratuita y publicar una nueva configuración atómicamente con `.store(...)`.
+An `RwLock` forces every reader to modify a shared reader counter; on 4–16 cores at hundreds of thousands of req/s, that cache line bounces constantly between CPUs (*cache-line bouncing*). `ArcSwap<AppState>` lets readers grab the active snapshot with near-zero overhead while writers publish a new snapshot atomically via `.store(...)`.
 
-- Dónde verlo: [`src/config/reload.rs`](../../src/config/reload.rs) y [ADR 0003](../adr/0003-lock-free-hot-reload-with-arc-swap.md).
+- See: [`src/config/reload.rs`](../../src/config/reload.rs) and [ADR 0003](../adr/0003-lock-free-hot-reload-with-arc-swap.md).
 
-## 5. Enums de cero asignación (`Either` en lugar de `BoxBody`)
+## 5. Zero-Allocation Enums (`Either` instead of `BoxBody`)
 
-`Box<dyn Body>` reserva memoria en el heap y llama a través de una vtable en cada chunk de respuesta. Usar `http_body_util::Either<TrackedIncoming, Full<Bytes>>` resuelve el tipo en tiempo de compilación (*static dispatch*) y evita reservas innecesarias.
+`Box<dyn Body>` allocates on the heap and dispatches through a vtable for every response chunk. Using `http_body_util::Either<TrackedIncoming, Full<Bytes>>` resolves the type at compile time (static dispatch) and avoids unnecessary heap allocations.
 
-- Dónde verlo: [`src/proxy/mod.rs`](../../src/proxy/mod.rs).
+- See: [`src/proxy/mod.rs`](../../src/proxy/mod.rs).
 
-## 6. Atómicos con `Ordering::Relaxed`, *sharding* y *read-before-write*
+## 6. `Ordering::Relaxed` Atomics, Sharding, and Read-Before-Write
 
-Para contadores de métricas o cursores de `RoundRobin` no necesitamos sincronizar otras variables alrededor del contador. `Ordering::Relaxed` garantiza atomicidad sin añadir barreras de memoria costosas entre núcleos.
+For metrics counters and `RoundRobin` cursors we do not need to synchronize surrounding memory across threads. `Ordering::Relaxed` guarantees atomicity without emitting expensive memory barriers between cores.
 
-Además, `dprx` aplica dos trucos de arquitectura de CPUs modernas (ver [ADR 0007](../adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md)):
-- **Alineación a línea de caché (`#[repr(align(64))]`) y *sharding* (`Metrics`):** cada hilo incrementa su propio shard en caché L1 sin invalidar las cachés de otros núcleos.
-- **Read-before-write (`Backend::record_success`):** comprobar `load() != 0` antes de hacer `store(0)` evita tráfico MESI innecesario cuando todo va bien.
+In addition, `dprx` applies two modern CPU cache optimizations (see [ADR 0007](../adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md)):
+- **Cache-line alignment (`#[repr(align(64))]`) and sharding (`Metrics`):** each thread increments its own shard in L1 cache without invalidating other cores' caches.
+- **Read-before-write (`Backend::record_success`):** checking `load() != 0` before calling `store(0)` avoids unnecessary MESI invalidation traffic on healthy requests.
 
-## 7. Manejo de errores sin `.unwrap()` en producción
+## 7. Error Handling Without `.unwrap()` in Production
 
-- `thiserror` (`ConfigError`) define errores tipados para la librería.
-- `anyhow::Result` añade contexto humano (`.with_context(...)`) en el arranque y recarga.
-- En el *hot path* de red jamás se llama a `.unwrap()` ni `.expect()`: cualquier fallo de red se traduce en `502`, `503` o `504`.
+- `thiserror` (`ConfigError`) defines typed library errors.
+- `anyhow::Result` attaches human-readable context (`.with_context(...)`) during startup and reload.
+- The network hot path never calls `.unwrap()` or `.expect()`: upstream failures map cleanly to `502`, `503`, or `504`.

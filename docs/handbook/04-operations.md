@@ -1,24 +1,24 @@
-# 04. Operaciones, Señales y Tuning en Linux
+# 04. Operations, Signals, and Linux Tuning
 
-## Señales POSIX
+## POSIX Signals
 
-| Señal | Acción |
+| Signal | Action |
 | :--- | :--- |
-| `SIGTERM` / `SIGINT` | **Graceful shutdown**: cierra los listeners, deja de aceptar nuevas conexiones, llama a `graceful_shutdown()` sobre cada conexión HTTP/1.1 en curso y espera hasta `shutdown_timeout_secs`. |
-| `SIGHUP` | **Hot reload**: revalida `dprx.toml` y publica el nuevo snapshot vía `ArcSwap` sin interrumpir peticiones activas. |
+| `SIGTERM` / `SIGINT` | **Graceful shutdown:** closes listeners, stops accepting new connections, calls `graceful_shutdown()` on every active HTTP/1.1 connection, and waits up to `shutdown_timeout_secs`. |
+| `SIGHUP` | **Hot reload:** re-validates `dprx.toml` and publishes the new snapshot via `ArcSwap` without interrupting in-flight requests. |
 
-## Observabilidad
+## Observability
 
-### Logs estructurados (`tracing`)
-Controlados mediante `RUST_LOG`:
-- **Producción / Benchmark:** `RUST_LOG=error` (cero I/O de log en el *hot path*).
-- **Operación estándar:** `RUST_LOG=info` (arranque, recargas, cambios de estado en health checks y shutdown).
-- **Depuración:** `RUST_LOG=debug` (errores individuales de upstream o upgrades).
+### Structured Logs (`tracing`)
+Controlled via `RUST_LOG`:
+- **Production / Benchmark:** `RUST_LOG=error` (zero log I/O on the hot path).
+- **Standard operation:** `RUST_LOG=info` (startup, reloads, health check state transitions, and shutdown).
+- **Debugging:** `RUST_LOG=debug` (individual upstream errors and upgrade events).
 
-### Métricas Prometheus (`metrics_listen`)
-Cuando se configura `metrics_listen = "127.0.0.1:9100"`, `dprx` expone:
+### Prometheus Metrics (`metrics_listen`)
+When `metrics_listen = "127.0.0.1:9100"` is set, `dprx` exposes:
 - `GET /healthz` → `200 OK` (`ok\n`)
-- `GET /metrics` → formato exposición Prometheus:
+- `GET /metrics` → Prometheus text exposition format:
   - `dprx_requests_total`
   - `dprx_responses_total{class="2xx"|"4xx"|"5xx"}`
   - `dprx_upstream_errors_total`
@@ -27,13 +27,13 @@ Cuando se configura `metrics_listen = "127.0.0.1:9100"`, `dprx` expone:
   - `dprx_upgrades_total`
   - `dprx_config_reloads_total`
 
-## Tuning recomendado en Linux
+## Recommended Linux Tuning
 
 ```bash
-# Límite de descriptores de fichero (cada conexión proxificada usa hasta 2 FDs)
+# File descriptor limit (each proxied connection uses up to 2 FDs)
 ulimit -n 65535
 
-# Cola máxima de accept() y backlog de red (requiere root)
+# Maximum accept() queue and network backlog (requires root)
 sudo sysctl -w net.core.somaxconn=65535
 sudo sysctl -w net.ipv4.tcp_max_syn_backlog=16384
 sudo sysctl -w net.ipv4.ip_local_port_range="10240 65535"

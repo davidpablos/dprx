@@ -1,32 +1,32 @@
-# ADR 0004: Smooth WRR precomputado lock-free y Least Connections con RAII `Drop`
+# ADR 0004: Precomputed Lock-Free Smooth WRR and RAII Least Connections
 
-- **Estado:** Aceptada
-- **Fecha:** 2026-12-30
+- **Status:** Accepted
+- **Date:** 2026-12-30
 
-## Contexto
+## Context
 
-El balanceo de carga ponderado ingenuo (enviar `w` peticiones seguidas al mismo backend antes de cambiar) genera ráfagas de tráfico perjudiciales. Por otro lado, un algoritmo `least_connections` que decrementa manualmente el contador tras recibir la respuesta pierde la cuenta cuando un cliente cancela la petición a mitad de camino (*panic*, timeout o desconexión TCP).
+Naive weighted round robin (sending `w` consecutive requests to the same backend before moving on) creates harmful traffic bursts. Meanwhile, a `least_connections` balancer that decrements its counter manually after reading a response leaks counts whenever a client cancels mid-flight (panic, timeout, or TCP disconnect).
 
-## Decisión
+## Decision
 
-1. **Smooth Weighted Round Robin (algoritmo exacto de Nginx):**
-   - Cuando la suma de pesos es `<= 4096`, se precomputa al arrancar el ciclo exacto periódico de SWRR en un `Vec<usize>` (p. ej. para `(5, 1, 1)` produce `[A, A, B, A, C, A, A]`).
-   - En estado sano, seleccionar backend es **totalmente lock-free**: un único `AtomicUsize::fetch_add(1, Ordering::Relaxed)` indexa la tabla precomputada.
-   - Si el backend seleccionado está marcado como *unhealthy* (o la suma de pesos supera `4096`), se cae automáticamente al algoritmo SWRR dinámico protegido por un `Mutex` sobre los backends sanos.
-2. **Least Connections con guardia RAII (`ActiveConnGuard`):**
-   - Al seleccionar un backend, `ActiveConnGuard::acquire()` incrementa `active_conns`.
-   - El guardia viaja dentro de `TrackedIncoming` (para respuestas en streaming) o dentro de la tarea del túnel `101 Upgrade`.
-   - `impl Drop for ActiveConnGuard` decrementa `active_conns` pase lo que pase, incluso si Tokio cancela el *future* por desconexión del cliente.
-3. **Health checks híbridos:**
-   - *Pasivos:* `passive_max_fails` fallos consecutivos expulsan al backend durante `passive_fail_timeout_secs`, tras lo cual vuelve en modo *half-open*.
-   - *Activos:* tarea periódica en background que evalúa un endpoint HTTP (`/health`) con umbrales de subida y bajada configurables.
+1. **Smooth Weighted Round Robin (exact Nginx algorithm):**
+   - When the sum of weights is `<= 4096`, the exact periodic SWRR cycle is precomputed at startup into a `Vec<usize>` (e.g. weights `(5, 1, 1)` yield `[A, A, B, A, C, A, A]`).
+   - When backends are healthy, selection is **completely lock-free**: a single `AtomicUsize::fetch_add(1, Ordering::Relaxed)` indexes the precomputed table.
+   - If the selected backend is unhealthy (or total weight exceeds `4096`), selection falls back to dynamic SWRR guarded by a `Mutex` over healthy targets.
+2. **Least Connections with RAII guard (`Selection::tracked`):**
+   - Acquiring a backend increments `active_conns`.
+   - The `Selection` travels inside `TrackedIncoming` (for streaming responses) or inside the `101 Upgrade` tunnel task.
+   - `impl Drop for Selection` decrements `active_conns` unconditionally, even if Tokio cancels the future on client disconnect.
+3. **Hybrid health checks:**
+   - *Passive:* `passive_max_fails` consecutive failures evict a backend for `passive_fail_timeout_secs`, after which it re-enters in half-open mode.
+   - *Active:* periodic background task probing an HTTP endpoint (`/health`) with configurable healthy/unhealthy thresholds.
 
-## Alternativas consideradas
+## Alternatives Considered
 
-- **SWRR dinámico siempre bajo `Mutex`:** introduce contención entre hilos en cada petición incluso cuando todos los backends están sanos.
-- **Contadores manuales para `least_connections`:** propensos a fugas silenciosas en rutas de error o cancelación asíncrona.
+- **Dynamic SWRR always behind a `Mutex`:** introduces cross-thread contention on every request even when all backends are healthy.
+- **Manual decrement counters for `least_connections`:** prone to silent leaks on error or async cancellation paths.
 
-## Consecuencias
+## Consequences
 
-- **Positivas:** distribución idéntica a Nginx con coste `O(1)` lock-free en el camino feliz y cero fugas en contadores de conexiones activas.
-- **Negativas:** si un upstream tiene pesos gigantescos cuya suma excede `4096`, usa la ruta dinámica con `Mutex`.
+- **Positive:** Nginx-identical traffic smoothing with `O(1)` lock-free cost on the happy path and leak-free active connection accounting.
+- **Negative:** upstreams whose total weights exceed `4096` use the `Mutex`-guarded dynamic path.

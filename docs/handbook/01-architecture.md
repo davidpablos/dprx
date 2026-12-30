@@ -1,15 +1,15 @@
-# 01. Arquitectura de `dprx`
+# 01. Architecture of `dprx`
 
-Este capítulo explica cómo se estructura `dprx` por dentro y qué ocurre con cada petición HTTP desde que llega al socket TCP hasta que el último byte vuelve al cliente.
+This chapter explains how `dprx` is structured internally and what happens to each HTTP request from the moment it hits the TCP socket until the last byte is returned to the client.
 
-## Flujo de una petición
+## Request Lifecycle
 
 ```mermaid
 flowchart LR
-    C["Cliente HTTP/1.1"] --> L["TcpListener (socket2: SO_REUSEPORT, backlog 4096, TCP_NODELAY)"]
+    C["HTTP/1.1 Client"] --> L["TcpListener (socket2: SO_REUSEPORT, backlog 4096, TCP_NODELAY)"]
     L --> S["serve_listener (Hyper 1.x HTTP/1.1)"]
     S --> H["proxy::handle_request"]
-    H --> M["Metrics (AtomicU64)"]
+    H --> M["Metrics (Sharded AtomicU64)"]
     H --> SNAP["ArcSwap<AppState>.load() (lock-free)"]
     SNAP --> R["Router (Host + matchit radix tree)"]
     R --> LB["LoadBalancer (RR / Smooth WRR / Least-Conn)"]
@@ -18,55 +18,55 @@ flowchart LR
     CL --> U["Upstream Backend"]
 ```
 
-1. **Aceptación de conexión (`src/server/mod.rs`):** `socket2` crea el socket soportando IPv4 e IPv6, `SO_REUSEADDR`, `SO_REUSEPORT` y un `backlog` alto (`4096` por defecto). Tras cada `accept()` se activa `TCP_NODELAY` (desactiva Nagle para evitar latencias artificiales de 40 ms en respuestas pequeñas).
-2. **Lectura de cabeceras:** `hyper::server::conn::http1::Builder` parsea HTTP/1.1 con `keep_alive(true)`, `pipeline_flush(true)` y `header_read_timeout` (protección básica contra *slowloris*).
-3. **Resolución de estado sin locks (`src/config/reload.rs`):** `ctx.state.load()` obtiene una referencia `Arc<AppState>` atómica y *lock-free* al snapshot activo. `ProxyContext` agrupa `state`, `client` y `metrics` en un único `Arc` para minimizar tráfico de contadores de referencias.
-4. **Routing (`src/router/mod.rs`):** solo inspecciona la cabecera `Host` (clonando `HeaderValue`, sin allocar `String`) cuando `has_host_routes()` o `add_forwarded_headers` están activos. Busca en el radix tree (`matchit`) del host virtual y cae al router por defecto si no hay coincidencia.
-5. **Selección de backend (`src/balancer/`):** `RoundRobin` y `SmoothWeightedRoundRobin` devuelven `Selection::untracked` (cero RMWs atómicos en `active_conns`); `LeastConnections` devuelve `Selection::tracked` (incrementa y decrementa vía RAII `Drop`).
-6. **Preparación de URI y cabeceras (`src/proxy/headers.rs`):**
-   - Si no hay `strip_prefix`, se clona `PathAndQuery` directamente sin re-parsear la URI.
-   - Si es un *upgrade* (`Connection: Upgrade` + `Upgrade`), se captura `hyper::upgrade::on(&mut req)` y se conservan las cabeceras de upgrade.
-   - En otro caso, se eliminan todas las cabeceras *hop-by-hop* (RFC 9110 §7.6.1) usando `static HeaderName` pre-validados y evitando reservar `Vec` para `keep-alive`/`close`.
-   - Opcionalmente se añaden `Forwarded` (RFC 7239), `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host` y `Via: 1.1 dprx`.
-7. **Forwarding en streaming:** `ctx.client.request(req)` envía el body `hyper::body::Incoming` en streaming hacia el upstream con timeout (`request_timeout_ms`). `Backend::record_success()` usa *read-before-write* para no ensuciar la línea de caché en el camino sano. Si falla -> `502 Bad Gateway`; si expira -> `504 Gateway Timeout`; si no hay backends sanos -> `503 Service Unavailable`.
-8. **Respuesta y liberación RAII:**
-   - Si el upstream devuelve `101 Switching Protocols`, se lanza `tokio::io::copy_bidirectional` entre cliente y upstream.
-   - En una respuesta HTTP normal, el body se envuelve en `TrackedIncoming` dentro de `Either::Left` (cero `Box` en heap). Cuando termina el stream o el cliente corta la conexión, se ejecuta `Drop` sobre `Selection` (decrementando `active_conns` si `tracked == true`).
+1. **Accepting the connection (`src/server/mod.rs`):** `socket2` creates the listener with IPv4/IPv6 support, `SO_REUSEADDR`, `SO_REUSEPORT`, and a high backlog (`4096` by default). After each `accept()`, `TCP_NODELAY` is enabled (disables Nagle's algorithm to avoid artificial 40 ms delays on small responses).
+2. **Reading headers:** `hyper::server::conn::http1::Builder` parses HTTP/1.1 with `keep_alive(true)`, `pipeline_flush(true)`, and `header_read_timeout` (basic slowloris protection).
+3. **Lock-free state lookup (`src/config/reload.rs`):** `ctx.state.load()` obtains an atomic, lock-free `Arc<AppState>` snapshot. `ProxyContext` bundles `state`, `client`, and `metrics` under a single `Arc` to cut refcount traffic.
+4. **Routing (`src/router/mod.rs`):** only inspects the `Host` header (cloning a ref-counted `HeaderValue`, never allocating a `String`) when `has_host_routes()` or `add_forwarded_headers` is enabled. Looks up the virtual-host radix tree (`matchit`) first and falls back to the default router.
+5. **Backend selection (`src/balancer/`):** `RoundRobin` and `SmoothWeightedRoundRobin` return `Selection::untracked` (zero atomic RMWs on `active_conns`); `LeastConnections` returns `Selection::tracked` (incremented on acquire and decremented via RAII `Drop`).
+6. **URI and header preparation (`src/proxy/headers.rs`):**
+   - When `strip_prefix` is `false`, `PathAndQuery` is cloned directly without re-parsing the URI.
+   - For HTTP upgrades (`Connection: Upgrade` + `Upgrade`), `hyper::upgrade::on(&mut req)` is captured and upgrade headers are preserved.
+   - Otherwise, RFC 9110 §7.6.1 hop-by-hop headers are stripped using pre-validated `static HeaderName`s, avoiding a `Vec` allocation for common tokens (`keep-alive`/`close`).
+   - Optionally appends `Forwarded` (RFC 7239), `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Via: 1.1 dprx`.
+7. **Streaming forwarding:** `ctx.client.request(req)` streams the `hyper::body::Incoming` body to the upstream with a timeout (`request_timeout_ms`). `Backend::record_success()` uses read-before-write to avoid dirtying the cache line on healthy requests. Errors map to `502 Bad Gateway`, timeouts to `504 Gateway Timeout`, and empty healthy pools to `503 Service Unavailable`.
+8. **Response and RAII cleanup:**
+   - If the upstream returns `101 Switching Protocols`, `tokio::io::copy_bidirectional` bridges client and upstream.
+   - For regular HTTP responses, the body is wrapped in `TrackedIncoming` inside `Either::Left` (zero heap `Box`). When the stream completes or the client disconnects, `Drop` runs on `Selection` (decrementing `active_conns` if `tracked == true`).
 
-## Modelos de ejecución (`src/server/runtime.rs`)
+## Execution Models (`src/server/runtime.rs`)
 
-| Característica | `multi-thread` (por defecto) | `thread-per-core` |
+| Feature | `multi-thread` (default) | `thread-per-core` |
 | :--- | :--- | :--- |
-| Runtime Tokio | Un pool *work-stealing* de `N` hilos | `N` runtimes `current_thread` independientes |
-| Listeners | Compartidos con `SO_REUSEPORT` | 1 socket `SO_REUSEPORT` por hilo |
-| Pool upstream | Compartido entre los `N` hilos | **Thread-local** (cero contención entre núcleos) |
-| Mejor para | Cargas mixtas o pocas conexiones largas | Máximo RPS en máquinas multi-core bajo alta concurrencia |
+| Tokio runtime | One work-stealing pool of `N` threads | `N` independent `current_thread` runtimes |
+| Listeners | Shared with `SO_REUSEPORT` | 1 `SO_REUSEPORT` socket per thread |
+| Upstream pool | Shared across all `N` threads | **Thread-local** (zero cross-core contention) |
+| Best for | Mixed workloads or few long-lived connections | Peak RPS on multi-core hosts under high concurrency |
 
-## Mapa de módulos
+## Module Map
 
 ```text
 src/
-├── lib.rs                 # Exporta módulos para tests de integración
-├── main.rs                # Allocator mimalloc, CLI clap, tracing
+├── lib.rs                 # Exports modules for integration tests
+├── main.rs                # mimalloc allocator, clap CLI, tracing setup
 ├── config/
-│   ├── mod.rs             # Esquema TOML y validación semántica
-│   └── reload.rs          # AppState inmutable, ArcSwap y SIGHUP
-├── metrics/mod.rs         # Contadores atómicos y endpoint /metrics + /healthz
+│   ├── mod.rs             # TOML schema and semantic validation
+│   └── reload.rs          # Immutable AppState, ArcSwap, and SIGHUP
+├── metrics/mod.rs         # Cache-line-sharded atomic counters, /metrics, /healthz
 ├── balancer/
-│   ├── mod.rs             # Backend, ActiveConnGuard (RAII), trait LoadBalancer
-│   ├── round_robin.rs     # Round Robin lock-free
-│   ├── smooth_wrr.rs      # Nginx Smooth WRR (schedule precomputado lock-free)
-│   ├── least_conn.rs      # Least Connections con tie-breaker rotatorio
-│   └── health.rs          # Active health checker periódico en background
+│   ├── mod.rs             # Backend, Selection (RAII), LoadBalancer trait
+│   ├── round_robin.rs     # Lock-free Round Robin
+│   ├── smooth_wrr.rs      # Nginx Smooth WRR (precomputed lock-free schedule)
+│   ├── least_conn.rs      # Least Connections with rotating tie-breaker
+│   └── health.rs          # Periodic background active health checker
 ├── router/mod.rs          # Virtual hosts + matchit radix tree
 ├── proxy/
-│   ├── mod.rs             # Pipeline streaming y TrackedIncoming
-│   ├── client.rs          # Pool HTTP/1.1 keep-alive (Hyper 1.x)
+│   ├── mod.rs             # Streaming pipeline and TrackedIncoming
+│   ├── client.rs          # HTTP/1.1 keep-alive pool (Hyper 1.x)
 │   ├── headers.rs         # RFC 9110 hop-by-hop + RFC 7239 Forwarded
 │   ├── upgrade.rs         # WebSockets / HTTP 101 copy_bidirectional
-│   └── errors.rs          # Respuestas estáticas 404 / 502 / 503 / 504
+│   └── errors.rs          # Static 404 / 502 / 503 / 504 responses
 └── server/
-    ├── mod.rs             # socket2 listener + bucle HTTP/1.1
+    ├── mod.rs             # socket2 listener + HTTP/1.1 accept loop
     ├── runtime.rs         # multi-thread vs thread-per-core
-    └── shutdown.rs        # ConnectionTracker + señales SIGTERM/SIGINT
+    └── shutdown.rs        # ConnectionTracker + SIGTERM/SIGINT signals
 ```

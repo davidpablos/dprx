@@ -1,46 +1,46 @@
-# ADR 0007: Optimizaciones del *hot path* (zero-alloc y alineación de línea de caché)
+# ADR 0007: Hot-Path Optimizations (Zero-Alloc and Cache-Line Alignment)
 
-- **Estado:** Aceptada
-- **Fecha:** 2026-12-30
+- **Status:** Accepted
+- **Date:** 2026-12-30
 
-## Contexto
+## Context
 
-El primer benchmark de `dprx` v0.2.0 frente a `nginx:stable` (registrado en `benches/results/baseline-v0.2.0.md`) ya mostró un rendimiento sólido (`195.7%` de Nginx en streaming `64 KB`, `110%` en `Connection: close`, `79–86%` en micro-payloads `128 B` y `75–81%` en load balancing `lb-swrr-c256`).
+The initial `dprx` v0.2.0 benchmark against `nginx:stable` (saved in `benches/results/baseline-v0.2.0.md`) was already strong (`195.7%` of Nginx on `64 KB` streaming, `110%` on `Connection: close`, `79–86%` on `128 B` micro-payloads, and `75–81%` on `lb-swrr-c256`).
 
-La auditoría del *hot path* reveló varias fricciones evitables en sistemas multi-core a >200k req/s:
-1. **False sharing en `Metrics`:** todos los workers incrementaban los mismos `AtomicU64` en una única línea de caché.
-2. **Escrituras atómicas innecesarias en `Backend::record_success()`:** cada petición sana ejecutaba dos `store(0)` sobre la misma línea de caché que `healthy` y `active_conns`, invalidando la caché L1 de los demás núcleos (tráfico MESI).
-3. **Overhead de `active_conns` en algoritmos que no lo necesitan:** `RoundRobin` y `SmoothWeightedRoundRobin` hacían `fetch_add(1)` y `fetch_sub(1)` en cada petición aunque nunca leen `active_conns`.
-4. **Asignaciones evitables por petición:**
-   - `host_header.map(str::to_owned)` asignaba un `String` en cada petición incluso sin virtual hosts ni cabeceras `Forwarded`.
-   - `build_upstream_uri` re-parseaba `PathAndQuery` aunque `strip_prefix == false`.
-   - `strip_hop_by_hop` creaba un `Vec<HeaderName>` y usaba `&str` sin pre-validar.
-   - `serve_listener` clonaba 3 `Arc` separados (`state`, `client`, `metrics`) en vez de 1.
-   - `prepare_upstream_request_headers` validaba `HeaderValue::from_str(&backend.address)` en cada petición.
+Auditing the hot path uncovered several avoidable costs on multi-core hosts above 200k req/s:
+1. **False sharing in `Metrics`:** all workers incremented the same `AtomicU64` counters on a single cache line.
+2. **Unnecessary atomic writes in `Backend::record_success()`:** every healthy request issued two `store(0)` writes on the same cache line as `healthy` and `active_conns`, invalidating other cores' L1 caches (MESI traffic).
+3. **Unneeded `active_conns` tracking:** `RoundRobin` and `SmoothWeightedRoundRobin` executed `fetch_add(1)` and `fetch_sub(1)` on every request even though they never inspect `active_conns`.
+4. **Avoidable per-request allocations:**
+   - `host_header.map(str::to_owned)` allocated a `String` on every request even without virtual hosts or `Forwarded` headers.
+   - `build_upstream_uri` re-parsed `PathAndQuery` even when `strip_prefix == false`.
+   - `strip_hop_by_hop` allocated a `Vec<HeaderName>` and removed headers by unvalidated `&str`.
+   - `serve_listener` cloned 3 separate `Arc`s (`state`, `client`, `metrics`) instead of 1.
+   - `prepare_upstream_request_headers` validated `HeaderValue::from_str(&backend.address)` on every request.
 
-## Decisión
+## Decision
 
-Aplicar las siguientes optimizaciones limpias y sin `unsafe`:
+Apply these clean, safe (`unsafe`-free) optimizations:
 
-1. **`Metrics` shardeado en 16 slots alineados a 64 bytes (`#[repr(align(64))]`)** con índice `thread_local!`. La suma se hace solo al leer `/metrics`.
-2. **`BackendState` alineado a 64 bytes + `read-before-write` en `record_success()`:** comprobar `load() != 0` antes de llamar a `store(0)`. Además se pre-calcula `Backend::host_header: HeaderValue`.
-3. **`Selection` unificado con tracking opcional:** un único `Arc<Backend>` y `tracked: bool`. `RoundRobin` y `SmoothWeightedRoundRobin` usan `Selection::untracked`; `LeastConnections` usa `Selection::tracked` (RAII `Drop`).
-4. **Eliminación de allocaciones en el *hot path*:**
-   - `Router::has_host_routes()` evita clonar `Host` cuando no hace falta (y si hace falta, se clona `HeaderValue` con refcount, nunca `String`).
-   - `build_upstream_uri` clona `PathAndQuery` directamente sin re-parsear cuando `!strip_prefix || prefix == "/"`.
-   - `strip_hop_by_hop` usa `static HeaderName` pre-validados y omite `keep-alive`/`close` para evitar crear el `Vec`.
-   - `ProxyContext` agrupa `state`, `client` y `metrics` bajo un único `Arc`.
+1. **16-shard cache-line-aligned `Metrics` (`#[repr(align(64))]`)** indexed via `thread_local!`. Aggregation only happens on `/metrics` scrapes (cold path).
+2. **64-byte-aligned `BackendState` + read-before-write in `record_success()`:** check `load() != 0` before calling `store(0)`. Pre-compute `Backend::host_header: HeaderValue` once at startup.
+3. **Unified `Selection` with optional tracking:** single `Arc<Backend>` plus `tracked: bool`. `RoundRobin` and `SmoothWeightedRoundRobin` return `Selection::untracked`; `LeastConnections` returns `Selection::tracked` (RAII `Drop`).
+4. **Zero-allocation hot-path fast routes:**
+   - `Router::has_host_routes()` skips cloning `Host` when unnecessary (and when needed, clones a ref-counted `HeaderValue`, never a `String`).
+   - `build_upstream_uri` clones `PathAndQuery` directly without re-parsing when `!strip_prefix || prefix == "/"`.
+   - `strip_hop_by_hop` uses pre-validated `static HeaderName`s and fast-skips `keep-alive`/`close` to avoid allocating `Vec`.
+   - `ProxyContext` bundles `state`, `client`, and `metrics` behind a single `Arc`.
 
-## Consecuencias
+## Consequences
 
-- **Positivas:** menos contención de líneas de caché, menos tráfico atómico y menos presión sobre el allocator manteniendo el código legible e idiomático (cero `unsafe`).
-- **Negativas:** `Metrics` ocupa ligeramente más memoria (~1 KB en lugar de ~72 bytes) y sumar `/metrics` recorre 16 shards (despreciable en cold path).
+- **Positive:** less cache-line contention, less atomic traffic, and lower allocator pressure while keeping the code readable and idiomatic (zero `unsafe`).
+- **Negative:** `Metrics` uses slightly more memory (~1 KB instead of ~72 bytes) and scraping `/metrics` sums 16 shards (negligible on the cold path).
 
-## Impacto medido (Antes vs Después)
+## Measured Impact (Before vs After)
 
-Datos medidos en el mismo entorno (16 cores, `proxy=0-3`, `loadgen=4-7`, `upstream=8-11`, `10s` + `2s` warmup, `0` errores; fuente: [`baseline-v0.2.0.md`](../../benches/results/baseline-v0.2.0.md) vs [`latest.md`](../../benches/results/latest.md)):
+Measured in the same environment (16 cores, `proxy=0-3`, `loadgen=4-7`, `upstream=8-11`, `10s` + `2s` warmup, `0` errors; source: [`baseline-v0.2.0.md`](../../benches/results/baseline-v0.2.0.md) vs [`latest.md`](../../benches/results/latest.md)):
 
-| Escenario | `dprx-mt` Antes | `dprx-mt` Después | Delta req/s | `p99` Antes → Después |
+| Scenario | `dprx-mt` Before | `dprx-mt` After | req/s Delta | `p99` Before → After |
 | :--- | ---: | ---: | ---: | ---: |
 | `small-c64` | 210,927 | **219,579** | **+4.1%** | 0.478 → **0.461 ms** |
 | `small-c256` | 220,267 | **229,319** | **+4.1%** | 1.849 → **1.776 ms** |
@@ -48,4 +48,4 @@ Datos medidos en el mismo entorno (16 cores, `proxy=0-3`, `loadgen=4-7`, `upstre
 | `close-c128` | 95,800 | **99,384** | **+3.7%** | 1.303 → **1.293 ms** |
 | **`lb-swrr-c256`** | 181,590 | **223,686** | **+23.2%** | 2.230 → **1.824 ms (-18.2%)** |
 
-La mayor ganancia (`+23.2%` en `lb-swrr-c256`) provino de eliminar las escrituras atómicas innecesarias en `active_conns` (`Selection::untracked` para SWRR/RR) y en `Backend::record_success()` (*read-before-write*), que antes provocaban intensa invalidación de líneas de caché entre los 4 núcleos al repartir tráfico entre 3 upstreams.
+The largest gain (`+23.2%` on `lb-swrr-c256`) came from removing unnecessary atomic writes on `active_conns` (`Selection::untracked` for SWRR/RR) and `Backend::record_success()` (read-before-write), which previously caused heavy cache-line invalidation across the 4 worker cores when balancing across 3 upstreams.
