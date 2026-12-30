@@ -65,25 +65,25 @@ cargo test --workspace
 
 ## Benchmarks vs Nginx
 
-Measured with **`oha 1.17.0`** (default load generator; automatic fallback to built-in `dprx-loadgen` or `LOADGEN=dprx-loadgen`) on a 16-core Linux host (CPU pinning: `0-3` proxy with 4 workers, `4-7` `oha`, `8-11` synthetic Rust upstreams; `nginx:stable` Debian/`glibc` with `--network host`, `access_log off`, `proxy_http_version 1.1`, `keepalive 256`, `proxy_buffering off`; `10s` duration + `2s` warmup, **`0` errors across all 18 runs**):
+Measured with **`oha 1.17.0`** (default load generator; automatic fallback to `dprx-loadgen`) using **3 Latin-square interleaved rounds** (eliminating thermal throttling and run-order bias) on a 16-core Intel i7-13620H Linux host (`0-3` proxy with 4 workers, `4-7` `oha`, `8-11` synthetic Rust upstreams; `nginx:stable` 1.30.9 Debian/`glibc` with `--network host`, `access_log off`, `proxy_http_version 1.1`, `keepalive 256`, `keepalive_requests 1000000`, `proxy_buffering on` + `64k` buffers; `5s` + `2s` warmup + `1s` cooldown per run; **`0` errors across all 54 runs**):
 
-| Scenario | `dprx-mt` | `dprx-tpc` | `nginx:stable` | `dprx-mt` vs Nginx | `dprx-tpc` vs Nginx |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `small-c64` (128 B KA) | 217,715 | 221,790 | 300,572 | **72.4%** | **73.8%** |
-| `small-c256` (128 B KA) | 227,486 | 197,702 | 250,570 | **90.8%** | **78.9%** |
-| `64k-c128` (64 KB stream) | **67,708** (4.23 GB/s) | 57,594 (3.60 GB/s) | 33,172 (2.07 GB/s) | **204.1% (2×)** | **173.6%** |
-| `close-c128` (`Connection: close`) | **98,002** | 84,486 | 87,285 | **112.3%** | **96.8%** |
-| `lb-swrr-c256` (3 upstreams SWRR) | 225,308 | 204,123 | 240,480 | **93.7%** | **84.9%** |
-| `qps100k-c128` (100k req/s SLA `p99`) | **3.743 ms** | **1.534 ms** | 13.366 ms | **3.6× lower p99** | **8.7× lower p99** |
+| Scenario | `dprx-mt` (med) | `dprx-tpc` (med) | `nginx:stable` (med) | Best `dprx` vs Nginx |
+| :--- | ---: | ---: | ---: | ---: |
+| `small-c64` (128 B KA) | 212,312 (±1.0%) | **236,890** (±2.3%) | **294,663** (±5.2%) | **80.4%** (`tpc`) |
+| `small-c256` (128 B KA) | 198,056 (±1.6%) | **216,280** (±0.7%) | **248,518** (±0.4%) | **87.0%** (`tpc`) |
+| `64k-c128` (64 KB) | **64,203** (4.01 GB/s) | 55,389 (3.46 GB/s) | **103,078** (6.44 GB/s) | **62.3%** (`mt`) |
+| `close-c128` (`Connection: close`) | 86,104 (±1.9%) | **87,054** (±1.3%) | **90,913** (±0.4%) | **95.8%** (`tpc`) |
+| `lb-swrr-c256` (3 upstreams SWRR) | 195,940 (±1.6%) | **209,980** (±0.8%) | **232,388** (±3.8%) | **90.4%** (`tpc`) |
+| `qps100k-c128` (100k req/s SLA `p99`) | `6.246 ms` | **`1.765 ms`** | `10.050 ms` | **5.7× lower p99** (`tpc`) |
 
-Full table with `p50`/`p95`/`p99`/`p99.9` latencies, RSS, and **Before vs After** comparison for [ADR 0007](docs/adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md) in [05. Comparative Benchmarking vs Nginx](docs/handbook/05-benchmarking.md).
+Full table with spreads, `p50`/`p95`/`p99`/`p99.9` latencies, symmetric `VmRSS`, upstream ceiling verification, and **Before vs After** comparison for [ADR 0007](docs/adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md) in [05. Comparative Benchmarking vs Nginx](docs/handbook/05-benchmarking.md).
 
 ```bash
-# Uses `oha` by default when installed, falls back to `dprx-loadgen`
+# Default: 3 interleaved rounds using `oha` (falls back to `dprx-loadgen`)
 ./benches/run_bench.sh
 
-# Explicitly select load generator
-LOADGEN=oha ./benches/run_bench.sh
+# Customize runs, duration, or load generator
+RUNS=3 DURATION=10 WARMUP=2 ./benches/run_bench.sh
 LOADGEN=dprx-loadgen ./benches/run_bench.sh
 ```
 

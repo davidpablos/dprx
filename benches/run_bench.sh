@@ -4,6 +4,13 @@ set -euo pipefail
 # Reproducible apples-to-apples benchmark suite:
 #   dprx (multi-thread) vs dprx (thread-per-core) vs nginx (glibc)
 #
+# Methodology:
+#   - Latin-square interleaved rounds (RUNS=3 default) so no proxy always runs
+#     cold or heat-soaked, reporting the median across rounds plus spread.
+#   - Identical /proc/<pid>/status VmRSS summation across master + all workers
+#     for both native processes and Docker containers.
+#   - Upstreams pinned to UPSTREAM_CPUS (up1 gets 4 workers so backend never bottlenecks).
+#
 # Load generator selection (LOADGEN env var):
 #   auto         -> uses `oha` if installed (default), otherwise falls back to `dprx-loadgen`
 #   oha          -> requires `oha`
@@ -17,8 +24,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-DURATION="${DURATION:-15}"
-WARMUP="${WARMUP:-3}"
+DURATION="${DURATION:-10}"
+WARMUP="${WARMUP:-2}"
+RUNS="${RUNS:-3}"
+COOLDOWN="${COOLDOWN:-1}"
 WORKERS="${WORKERS:-4}"
 LOADGEN="${LOADGEN:-auto}"
 PROXY_CPUS="${PROXY_CPUS:-0-3}"
@@ -33,6 +42,7 @@ LOADGEN_BIN="${ROOT_DIR}/target/release/dprx-loadgen"
 RESULTS_DIR="${SCRIPT_DIR}/results"
 mkdir -p "${RESULTS_DIR}"
 OUT_MD="${OUT_MD:-${RESULTS_DIR}/latest.md}"
+TMP_RUNS="$(mktemp -d)"
 ulimit -n 65535 2>/dev/null || true
 
 case "${LOADGEN}" in
@@ -81,8 +91,8 @@ if [[ "${LOADGEN_MODE}" == "oha" ]]; then
     LOADGEN_LABEL="$(oha --version)"
 fi
 
-echo "=== dprx Benchmark Suite ==="
-echo "Duration: ${DURATION}s (warmup: ${WARMUP}s) | Workers: ${WORKERS}"
+echo "=== dprx Benchmark Suite (Interleaved Median) ==="
+echo "Runs: ${RUNS} | Duration: ${DURATION}s (warmup: ${WARMUP}s, cooldown: ${COOLDOWN}s) | Workers: ${WORKERS}"
 echo "Nginx mode: ${NGINX_MODE} | Load generator: ${LOADGEN_LABEL}"
 echo "CPUs: proxy=${PROXY_CPUS}, loadgen=${LOADGEN_CPUS}, upstream=${UPSTREAM_CPUS}"
 echo
@@ -102,7 +112,7 @@ cleanup() {
         kill "${pid}" 2>/dev/null || true
         wait "${pid}" 2>/dev/null || true
     done
-    rm -f /tmp/dprx-bench-nginx.pid
+    rm -rf "${TMP_RUNS}" /tmp/dprx-bench-nginx.pid
 }
 trap cleanup EXIT
 
@@ -119,11 +129,14 @@ wait_port() {
 }
 
 start_upstreams() {
-    for i in 1 2 3; do
+    # Give up1 (used by all single-backend scenarios) 4 workers so it never bottlenecks.
+    local up_workers=(4 2 2)
+    for idx in 0 1 2; do
+        local i=$((idx + 1))
         local port=$((9000 + i))
         taskset -c "${UPSTREAM_CPUS}" "${UPSTREAM_BIN}" \
             --listen "127.0.0.1:${port}" \
-            --workers 2 \
+            --workers "${up_workers[$idx]}" \
             --id "up${i}" >/dev/null 2>&1 &
         UP_PIDS+=($!)
         wait_port "${port}"
@@ -178,18 +191,33 @@ stop_proxy() {
     sleep 0.3
 }
 
+# Symmetrically sums /proc/<pid>/status VmRSS (MB) across master + all workers
+# for both native processes and Docker containers (no cgroup page-cache skew).
 sample_rss_mb() {
     local target="$1"
     if [[ "${target}" == "nginx" && "${NGINX_MODE}" == "docker" ]]; then
-        docker stats --no-stream --format '{{.MemUsage}}' "${DOCKER_NAME}" 2>/dev/null | awk '{print $1}' || echo "n/a"
+        docker exec "${DOCKER_NAME}" sh -c \
+            'awk "/^VmRSS:/ {s+=\$2} END {printf \"%.2f\", s/1024}" /proc/[0-9]*/status 2>/dev/null' \
+            2>/dev/null || echo "0.0"
         return
     fi
-    if [[ -n "${PROXY_PID}" && -r "/proc/${PROXY_PID}/status" ]]; then
-        local kb
-        kb=$(awk '/VmRSS:/ {print $2}' "/proc/${PROXY_PID}/status" 2>/dev/null || echo 0)
-        awk -v k="${kb:-0}" 'BEGIN {printf "%.1fMB", k/1024}'
+    if [[ -n "${PROXY_PID}" ]]; then
+        local pids=("${PROXY_PID}")
+        while IFS= read -r child; do
+            [[ -n "${child}" ]] && pids+=("${child}")
+        done < <(pgrep -P "${PROXY_PID}" 2>/dev/null || true)
+
+        local total_kb=0
+        for p in "${pids[@]}"; do
+            if [[ -r "/proc/${p}/status" ]]; then
+                local kb
+                kb=$(awk '/^VmRSS:/ {print $2}' "/proc/${p}/status" 2>/dev/null || echo 0)
+                total_kb=$((total_kb + ${kb:-0}))
+            fi
+        done
+        awk -v k="${total_kb}" 'BEGIN {printf "%.2f", k/1024}'
     else
-        echo "n/a"
+        echo "0.0"
     fi
 }
 
@@ -222,14 +250,16 @@ run_load() {
             --output-format json \
             "${oha_extra[@]}" "${PROXY_URL}${path}")
 
-        python3 -c '
+        python3 - "${raw_json}" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 s = d["summary"]
 lp = d["latencyPercentiles"]
 err_dist = d.get("errorDistribution", {}) or {}
 status_dist = d.get("statusCodeDistribution", {}) or {}
-errors = sum(err_dist.values()) + sum(v for k, v in status_dist.items() if not str(k).startswith("2"))
+errors = sum(err_dist.values()) + sum(
+    v for k, v in status_dist.items() if not str(k).startswith("2")
+)
 out = {
     "rps": s["requestsPerSec"],
     "mb_s": s["sizePerSec"] / (1024.0 * 1024.0),
@@ -240,7 +270,7 @@ out = {
     "errors": errors,
 }
 print(json.dumps(out))
-' "${raw_json}"
+PY
     else
         local extra=()
         if [[ "${mode}" == "close" ]]; then
@@ -261,6 +291,7 @@ TARGETS=("dprx-mt" "dprx-tpc")
 if [[ "${NGINX_MODE}" != "none" ]]; then
     TARGETS+=("nginx")
 fi
+NUM_TARGETS=${#TARGETS[@]}
 
 # Format: name:path:conns:mode[:qps]
 SCENARIOS=(
@@ -276,30 +307,84 @@ fi
 
 start_upstreams
 
-{
-    echo "| Scenario | Proxy | req/s | MB/s | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Errors | RSS |"
-    echo "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-} > "${OUT_MD}"
+# Interleaved Latin-square execution: outer=scenario, middle=run, inner=rotated targets.
+for sc in "${SCENARIOS[@]}"; do
+    IFS=":" read -r name path conns mode qps_val <<< "${sc}"
+    for run_i in $(seq 1 "${RUNS}"); do
+        offset=$(( (run_i - 1) % NUM_TARGETS ))
+        for t_idx in $(seq 0 $((NUM_TARGETS - 1))); do
+            target="${TARGETS[$(( (t_idx + offset) % NUM_TARGETS ))]}"
+            start_proxy "${target}"
+            json=$(run_load "${path}" "${conns}" "${mode}" "${qps_val:-}")
+            rss_mb=$(sample_rss_mb "${target}")
+            stop_proxy
 
-cat "${OUT_MD}"
-
-for target in "${TARGETS[@]}"; do
-    start_proxy "${target}"
-    for sc in "${SCENARIOS[@]}"; do
-        IFS=":" read -r name path conns mode qps_val <<< "${sc}"
-        json=$(run_load "${path}" "${conns}" "${mode}" "${qps_val:-}")
-        rss=$(sample_rss_mb "${target}")
-        row=$(python3 -c '
+            line=$(python3 - "${json}" "${rss_mb}" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-name, target, rss = sys.argv[2], sys.argv[3], sys.argv[4]
-print(f"| `{name}` | `{target}` | {d['\''rps'\'']:,.0f} | {d['\''mb_s'\'']:,.1f} | {d['\''p50_ms'\'']:.3f} | {d['\''p95_ms'\'']:.3f} | {d['\''p99_ms'\'']:.3f} | {d['\''p999_ms'\'']:.3f} | {d['\''errors'\'']} | {rss} |")
-' "${json}" "${name}" "${target}" "${rss}")
-        echo "${row}"
-        echo "${row}" >> "${OUT_MD}"
+d["rss_mb"] = float(sys.argv[2])
+print(json.dumps(d))
+PY
+)
+            echo "${line}" >> "${TMP_RUNS}/${name}__${target}.jsonl"
+            python3 - "${line}" "${run_i}" "${RUNS}" "${name}" "${target}" <<'PY' >&2
+import json, sys
+d = json.loads(sys.argv[1])
+print(f"  [run {sys.argv[2]}/{sys.argv[3]}] {sys.argv[4]:<13} {sys.argv[5]:<9} rps={d['rps']:>9,.0f}  p50={d['p50_ms']:>6.3f}ms  p95={d['p95_ms']:>6.3f}ms  p99={d['p99_ms']:>6.3f}ms  err={d['errors']}  rss={d['rss_mb']:.1f}MB")
+PY
+            if [[ "${COOLDOWN}" -gt 0 ]]; then
+                sleep "${COOLDOWN}"
+            fi
+        done
     done
-    stop_proxy
 done
 
 echo
-echo "Saved results to ${OUT_MD}"
+
+# Aggregate medians and spread across all runs.
+{
+    echo "| Scenario | Proxy | req/s (med) | Spread | MB/s | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Errors | RSS |"
+    echo "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+} > "${OUT_MD}"
+
+for sc in "${SCENARIOS[@]}"; do
+    IFS=":" read -r name path conns mode qps_val <<< "${sc}"
+    for target in "${TARGETS[@]}"; do
+        datafile="${TMP_RUNS}/${name}__${target}.jsonl"
+        row=$(python3 - "${datafile}" "${name}" "${target}" "${mode}" <<'PY'
+import json, statistics, sys
+
+path, name, target, mode = sys.argv[1:5]
+with open(path) as f:
+    rows = [json.loads(line) for line in f if line.strip()]
+
+med = lambda key: statistics.median(r[key] for r in rows)
+rps = med("rps")
+mb_s = med("mb_s")
+p50 = med("p50_ms")
+p95 = med("p95_ms")
+p99 = med("p99_ms")
+p999 = med("p999_ms")
+rss = med("rss_mb")
+errors = sum(r["errors"] for r in rows)
+
+if mode == "qps":
+    lo = min(r["p99_ms"] for r in rows)
+    hi = max(r["p99_ms"] for r in rows)
+    spread = f"p99 {lo:.1f}–{hi:.1f}ms"
+else:
+    lo = min(r["rps"] for r in rows)
+    hi = max(r["rps"] for r in rows)
+    pct = ((hi - lo) / (2.0 * rps) * 100.0) if rps > 0 else 0.0
+    spread = f"±{pct:.1f}%"
+
+print(f"| `{name}` | `{target}` | {rps:,.0f} | {spread} | {mb_s:,.1f} | {p50:.3f} | {p95:.3f} | {p99:.3f} | {p999:.3f} | {errors} | {rss:.1f}MB |")
+PY
+)
+        echo "${row}" >> "${OUT_MD}"
+    done
+done
+
+cat "${OUT_MD}"
+echo
+echo "Saved median results (${RUNS} interleaved runs) to ${OUT_MD}"
