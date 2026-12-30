@@ -1,8 +1,8 @@
-# 05. Comparative Benchmarking vs Nginx and `rxh`
+# 05. Comparative Benchmarking vs Nginx
 
 ## Goal
 
-Compare **`dprx` (multi-thread)**, **`dprx` (thread-per-core)**, **Nginx (`nginx:stable`)**, and **`rxh` (Antonio Sarosi)** reproducibly, fairly, and without configuration bias.
+Compare **`dprx` (multi-thread)**, **`dprx` (thread-per-core)**, and **Nginx (`nginx:stable`)** reproducibly, fairly, and without configuration bias.
 
 ## How to Run
 
@@ -15,7 +15,6 @@ Optional environment variables:
 - `DURATION=30` (default `15` seconds per scenario)
 - `WARMUP=5` (default `3` seconds)
 - `WORKERS=4` (default `4`)
-- `INCLUDE_RXH=0` (default `1`: clones and builds `antoniosarosi/rxh` into `benches/.cache/rxh`, ignored by Git, stripping only the two `#![feature(...)]` gates already stabilized in Rust 1.70/1.76)
 - `PROXY_CPUS=0-3 LOADGEN_CPUS=4-7 UPSTREAM_CPUS=8-11`
 
 What the script does:
@@ -41,13 +40,12 @@ What the script does:
 | `close-c128` | `128 B`, `Connection: close`, 128 connections | `accept()`, `SO_REUSEPORT`, and TCP teardown cost |
 | `lb-swrr-c256` | `128 B`, 3 upstreams SWRR `(5, 2, 1)`, 256 connections | Load balancer and multi-pool cost |
 
-## Measured Results (4 Proxies, `0` Errors Across All 20 Runs)
+## Measured Results (`0` Errors Across All 15 Runs)
 
 Test environment:
 - Linux x86_64 host (16 cores), `rustc 1.101.0`, `ulimit -n 524288`.
 - `dprx` release: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `mimalloc` (`3.2 MB` stripped binary).
 - `nginx:stable` (Debian/`glibc`) with `--network host`, `--cpuset-cpus="0-3"`, `--ulimit nofile=65535:65535`.
-- `rxh` (`antoniosarosi/rxh`, `cargo build --release`, `stdout` redirected to `/dev/null`).
 - CPU pinning: `proxy=0-3`, `loadgen=4-7`, `upstream=8-11`.
 - Duration: `10s` per scenario (`2s` warmup), `4` workers.
 
@@ -68,11 +66,6 @@ Test environment:
 | `64k-c128` | `nginx` | 31,474 | 1,967.2 | 4.003 | 4.816 | 5.266 | 5.569 | 0 | 15.87MiB |
 | `close-c128` | `nginx` | 86,473 | 10.6 | 0.754 | 1.206 | 1.486 | 2.740 | 0 | 15.55MiB |
 | `lb-swrr-c256` | `nginx` | 235,408 | 28.7 | 1.014 | 1.330 | 1.738 | 2.335 | 0 | 17.14MiB |
-| `small-c64` | `rxh` | 16,612 | 2.0 | 0.925 | 20.850 | 25.600 | 31.070 | 0 | 6.5MB |
-| `small-c256` | `rxh` | 16,251 | 2.0 | 4.500 | 78.900 | 102.000 | 126.000 | 0 | 11.9MB |
-| `64k-c128` | `rxh` | 3,086 | 192.9 | 41.150 | 43.030 | 44.200 | 46.350 | 0 | 12.0MB |
-| `close-c128` | `rxh` | 53,708 | 6.6 | 2.207 | 3.174 | 3.658 | 4.286 | 0 | 11.9MB |
-| `lb-swrr-c256` | `rxh` | 25,212 | 3.1 | 4.082 | 55.900 | 76.010 | 94.300 | 0 | 13.8MB |
 
 ## Before vs After Hot-Path Optimizations ([ADR 0007](../adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md))
 
@@ -88,15 +81,8 @@ Direct comparison of `dprx-mt` between [`benches/results/baseline-v0.2.0.md`](..
 
 ## Technical Takeaways
 
-1. **`dprx` vs `nginx:stable`:**
-   - **Streaming `64k-c128`:** `dprx-mt` reaches **3.96 GB/s (63,344 req/s)** vs **1.97 GB/s (31,474 req/s)** for Nginx (**2.01× faster**, p99 `3.40 ms` vs `5.27 ms`). Honest caveat: Nginx ran with `proxy_buffering off;` to match unbuffered streaming.
-   - **Ephemeral connections `close-c128`:** `dprx-mt` beats Nginx by **+14.9%** (`99,384` vs `86,473` req/s) with lower p99 latency (`1.29 ms` vs `1.49 ms`).
-   - **Keep-Alive micro-payloads and Load Balancing:** `dprx-mt` hits **87.4%** (`small-c64`), **90.6%** (`small-c256`), and **95.0%** (`lb-swrr-c256`) of Nginx's throughput.
-   - **Tail latency on `small-c64`:** `dprx-tpc` achieved lower `p99` (`0.386 ms`) and `p99.9` (`0.449 ms`) than Nginx (`0.729 ms` and `0.904 ms`).
-2. **Why `rxh` sits around ~16k req/s (and why it's a great lesson):**
-   - This harness reproduces almost verbatim the **~15,000 req/s** shown in Antonio Sarosi's YouTube video (`16,612 req/s` on `small-c64`).
-   - **No upstream keep-alive pool:** `rxh/src/service/proxy.rs` runs `TcpStream::connect(to)` + HTTP handshake on every single request, paying the full 3-way handshake and teardown cost per request.
-   - **No `TCP_NODELAY`:** on `64k-c128`, `rxh` hits a `p50` of **`41.15 ms`** — the textbook signature of **Nagle + delayed ACK (40 ms)** on Linux.
-   - **Unconditional per-request logging to `stdout`:** `rxh` prints one line per request with no flag to disable it (even with `stdout` redirected to `/dev/null`, it still executes `write(1, ...)` under the global `stdout` lock).
-   - **Per-request extras:** always injects `Forwarded` (disabled in `dprx` and `nginx` for parity in this benchmark) and wraps every response in `BoxBody`.
-3. **Memory (RSS):** Nginx and `rxh` use less RAM (`13–17 MiB` and `6.5–13.8 MB` respectively) compared to `dprx` (`21–79 MB`), which includes pre-reserved `mimalloc` arenas and streaming buffers for high concurrency.
+1. **Streaming `64k-c128`:** `dprx-mt` reaches **3.96 GB/s (63,344 req/s)** vs **1.97 GB/s (31,474 req/s)** for Nginx (**2.01× faster**, p99 `3.40 ms` vs `5.27 ms`). Honest caveat: Nginx ran with `proxy_buffering off;` to match unbuffered streaming.
+2. **Ephemeral connections `close-c128`:** `dprx-mt` beats Nginx by **+14.9%** (`99,384` vs `86,473` req/s) with lower p99 latency (`1.29 ms` vs `1.49 ms`).
+3. **Keep-Alive micro-payloads and Load Balancing:** `dprx-mt` hits **87.4%** (`small-c64`), **90.6%** (`small-c256`), and **95.0%** (`lb-swrr-c256`) of Nginx's throughput.
+4. **Tail latency on `small-c64`:** `dprx-tpc` achieved lower `p99` (`0.386 ms`) and `p99.9` (`0.449 ms`) than Nginx (`0.729 ms` and `0.904 ms`).
+5. **Memory (RSS):** Nginx uses less RAM (`13–17 MiB`) compared to `dprx` (`21–79 MB`), which includes pre-reserved `mimalloc` arenas and streaming buffers for high concurrency.

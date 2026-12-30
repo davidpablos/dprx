@@ -63,22 +63,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## Benchmarks vs Nginx and `rxh` (Antonio Sarosi)
+## Benchmarks vs Nginx
 
-Measured on a 16-core Linux host (CPU pinning: `0-3` proxy with 4 workers, `4-7` `dprx-loadgen`, `8-11` synthetic Rust upstreams; `nginx:stable` Debian/`glibc` with `--network host`, `access_log off`, `proxy_http_version 1.1`, `keepalive 256`, `proxy_buffering off`; `rxh` built from `antoniosarosi/rxh` in release mode; `10s` duration + `2s` warmup, **`0` errors across all 20 runs**):
+Measured on a 16-core Linux host (CPU pinning: `0-3` proxy with 4 workers, `4-7` `dprx-loadgen`, `8-11` synthetic Rust upstreams; `nginx:stable` Debian/`glibc` with `--network host`, `access_log off`, `proxy_http_version 1.1`, `keepalive 256`, `proxy_buffering off`; `10s` duration + `2s` warmup, **`0` errors across all 15 runs**):
 
-| Scenario | `dprx-mt` | `dprx-tpc` | `nginx:stable` | `rxh` | `dprx-mt` vs Nginx | `dprx-mt` vs `rxh` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `small-c64` (128 B KA) | 219,579 | 214,675 | 251,252 | 16,612 | **87.4%** | **13.2×** |
-| `small-c256` (128 B KA) | 229,319 | 208,749 | 253,177 | 16,251 | **90.6%** | **14.1×** |
-| `64k-c128` (64 KB stream) | **63,344** (3.96 GB/s) | 53,512 (3.34 GB/s) | 31,474 (1.97 GB/s) | 3,086 (193 MB/s) | **201.3% (2×)** | **20.5×** |
-| `close-c128` (`Connection: close`) | **99,384** | 84,516 | 86,473 | 53,708 | **114.9%** | **1.85×** |
-| `lb-swrr-c256` (3 upstreams SWRR) | 223,686 | 198,706 | 235,408 | 25,212 | **95.0%** | **8.9×** |
+| Scenario | `dprx-mt` | `dprx-tpc` | `nginx:stable` | `dprx-mt` vs Nginx | `dprx-tpc` vs Nginx |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `small-c64` (128 B KA) | 219,579 | 214,675 | 251,252 | **87.4%** | **85.4%** |
+| `small-c256` (128 B KA) | 229,319 | 208,749 | 253,177 | **90.6%** | **82.5%** |
+| `64k-c128` (64 KB stream) | **63,344** (3.96 GB/s) | 53,512 (3.34 GB/s) | 31,474 (1.97 GB/s) | **201.3% (2×)** | **170.0%** |
+| `close-c128` (`Connection: close`) | **99,384** | 84,516 | 86,473 | **114.9%** | **97.7%** |
+| `lb-swrr-c256` (3 upstreams SWRR) | 223,686 | 198,706 | 235,408 | **95.0%** | **84.4%** |
 
-Full table with `p50`/`p95`/`p99`/`p99.9` latencies, RSS, **Before vs After** comparison for [ADR 0007](docs/adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md), and technical analysis of `rxh` in [05. Comparative Benchmarking vs Nginx and `rxh`](docs/handbook/05-benchmarking.md).
+Full table with `p50`/`p95`/`p99`/`p99.9` latencies, RSS, and **Before vs After** comparison for [ADR 0007](docs/adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md) in [05. Comparative Benchmarking vs Nginx](docs/handbook/05-benchmarking.md).
 
 ```bash
-# Run all 4 proxies (set INCLUDE_RXH=0 to skip rxh)
 ./benches/run_bench.sh
 ```
 
@@ -89,7 +88,7 @@ Full table with `p50`/`p95`/`p99`/`p99.9` latencies, RSS, **Before vs After** co
 - [02. Rust Concepts Used in `dprx`](docs/handbook/02-rust-concepts.md)
 - [03. Configuration Reference (`dprx.toml`)](docs/handbook/03-configuration.md)
 - [04. Operations, Signals, and Linux Tuning](docs/handbook/04-operations.md)
-- [05. Comparative Benchmarking vs Nginx and `rxh`](docs/handbook/05-benchmarking.md)
+- [05. Comparative Benchmarking vs Nginx](docs/handbook/05-benchmarking.md)
 - [06. Testing Guide (Unit and Integration)](docs/handbook/06-testing-guide.md)
 - [07. Recommended Reading Order (Studying `dprx`)](docs/handbook/07-reading-order.md)
 

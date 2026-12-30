@@ -1,6 +1,5 @@
 [workspace]
 members = [".", "benches/upstream", "benches/loadgen"]
-exclude = ["benches/.cache/rxh"]
 resolver = "2"
 
 [package]
