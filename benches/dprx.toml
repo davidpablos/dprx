@@ -1,0 +1,44 @@
+# Benchmark config matching benches/nginx.conf apples-to-apples.
+# Logging is controlled via RUST_LOG=error; forwarded headers are disabled
+# to match Nginx's minimal proxy_pass configuration.
+
+[server]
+listen = ["127.0.0.1:8080"]
+workers = 4
+runtime = "multi-thread"
+backlog = 4096
+shutdown_timeout_secs = 10
+header_read_timeout_secs = 15
+add_forwarded_headers = false
+
+[pool]
+idle_timeout_secs = 65
+max_idle_per_host = 256
+connect_timeout_ms = 3000
+request_timeout_ms = 30000
+
+[[upstreams]]
+name = "single_backend"
+algorithm = "round_robin"
+passive_max_fails = 0
+targets = [
+    { address = "127.0.0.1:9001" },
+]
+
+[[upstreams]]
+name = "lb_backend"
+algorithm = "weighted_round_robin"
+passive_max_fails = 0
+targets = [
+    { address = "127.0.0.1:9001", weight = 5 },
+    { address = "127.0.0.1:9002", weight = 2 },
+    { address = "127.0.0.1:9003", weight = 1 },
+]
+
+[[routes]]
+path_prefix = "/lb"
+upstream = "lb_backend"
+
+[[routes]]
+path_prefix = "/"
+upstream = "single_backend"

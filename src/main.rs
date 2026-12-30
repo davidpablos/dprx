@@ -1,15 +1,89 @@
-mod process;
+use std::path::PathBuf;
 
-use crate::process::master::Master;
-use std::io::{Read, Write};
-use std::process as std_process;
+use anyhow::{Context, Result};
+use clap::Parser;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
 
-fn main() {
-    let master = Master::new(String::from("127.0.0.1"), 9000, 3);
-    master.start_workers();
+use dprx::config::{Config, RuntimeMode};
+use dprx::server::runtime;
 
-    println!("Parent PID {}: forked all children", std_process::id());
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "dprx",
+    version,
+    about = "High-performance HTTP/1.1 reverse proxy in Rust (Tokio + Hyper 1.x)"
+)]
+struct Cli {
+    /// Path to TOML configuration file.
+    #[arg(short, long, default_value = "dprx.toml")]
+    config: PathBuf,
+
+    /// Parse and validate configuration, print summary, and exit.
+    #[arg(long)]
+    validate: bool,
+
+    /// Override worker count defined in configuration.
+    #[arg(long)]
+    workers: Option<usize>,
+
+    /// Override runtime execution model (multi-thread or thread-per-core).
+    #[arg(long, value_enum)]
+    runtime: Option<RuntimeMode>,
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+fn main() -> Result<()> {
+    init_tracing();
+
+    let cli = Cli::parse();
+    let mut cfg = Config::from_file(&cli.config)
+        .with_context(|| format!("failed to load configuration from {}", cli.config.display()))?;
+
+    if let Some(workers) = cli.workers {
+        if workers == 0 {
+            anyhow::bail!("--workers must be greater than 0");
+        }
+        cfg.server.workers = Some(workers);
     }
+
+    if let Some(mode) = cli.runtime {
+        cfg.server.runtime = mode;
+    }
+
+    cfg.validate()
+        .with_context(|| format!("invalid configuration in {}", cli.config.display()))?;
+
+    if cli.validate {
+        println!(
+            "Configuration OK: {} listener(s), {} upstream(s), {} route(s), runtime={:?}, workers={}",
+            cfg.server.listen.len(),
+            cfg.upstreams.len(),
+            cfg.routes.len(),
+            cfg.server.runtime,
+            cfg.effective_workers(),
+        );
+        return Ok(());
+    }
+
+    info!(
+        config = %cli.config.display(),
+        runtime = ?cfg.server.runtime,
+        workers = cfg.effective_workers(),
+        listeners = ?cfg.server.listen,
+        "starting dprx"
+    );
+
+    runtime::run(cfg, cli.config)
 }

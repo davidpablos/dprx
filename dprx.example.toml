@@ -1,0 +1,75 @@
+# dprx example configuration
+# Validate with: dprx --validate -c dprx.example.toml
+
+[server]
+# One or more listen addresses (IPv4 and IPv6 supported)
+listen = ["127.0.0.1:8080"]
+# Omit to auto-detect available CPU cores
+workers = 4
+# Execution model: "multi-thread" (Tokio work-stealing) or "thread-per-core" (SO_REUSEPORT)
+runtime = "multi-thread"
+# TCP listen backlog
+backlog = 4096
+# Seconds to wait for in-flight requests to complete during SIGTERM/SIGINT
+shutdown_timeout_secs = 30
+# Maximum time to receive HTTP request headers (slowloris protection)
+header_read_timeout_secs = 15
+# Optional Prometheus /metrics and /healthz endpoint
+metrics_listen = "127.0.0.1:9100"
+# Append RFC 7239 Forwarded, X-Forwarded-*, and Via headers
+add_forwarded_headers = true
+
+[pool]
+# Idle keep-alive connection lifetime in upstream pool
+idle_timeout_secs = 90
+# Maximum idle keep-alive connections cached per upstream host (per pool)
+max_idle_per_host = 256
+# Upstream TCP connect timeout in milliseconds
+connect_timeout_ms = 3000
+# End-to-end upstream response header timeout in milliseconds
+request_timeout_ms = 30000
+
+[[upstreams]]
+name = "api_pool"
+# Load balancing: "round_robin", "weighted_round_robin" (Nginx SWRR), or "least_connections"
+algorithm = "weighted_round_robin"
+passive_max_fails = 3
+passive_fail_timeout_secs = 10
+targets = [
+    { address = "127.0.0.1:9001", weight = 5 },
+    { address = "127.0.0.1:9002", weight = 2 },
+    { address = "127.0.0.1:9003", weight = 1 },
+]
+
+[upstreams.health_check]
+path = "/health"
+interval_secs = 5
+timeout_ms = 1000
+unhealthy_threshold = 2
+healthy_threshold = 2
+
+[[upstreams]]
+name = "ws_pool"
+algorithm = "least_connections"
+targets = [
+    { address = "127.0.0.1:9010" },
+]
+
+[[routes]]
+host = "api.example.local"
+path_prefix = "/v1"
+upstream = "api_pool"
+strip_prefix = true
+preserve_host = false
+
+[[routes]]
+path_prefix = "/ws"
+upstream = "ws_pool"
+strip_prefix = false
+preserve_host = true
+
+[[routes]]
+path_prefix = "/"
+upstream = "api_pool"
+strip_prefix = false
+preserve_host = false

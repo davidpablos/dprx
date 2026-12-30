@@ -1,0 +1,133 @@
+//! Lock-free hot configuration reloading powered by [`ArcSwap`] and Unix `SIGHUP`.
+//!
+//! Instead of protecting the router and load balancers with an `RwLock` (which causes
+//! cache-line bouncing across worker cores on every request), runtime state is wrapped
+//! in an immutable [`AppState`] snapshot. Readers call `state.load()` without blocking;
+//! writers validate the new config and swap the pointer atomically via `state.store(...)`.
+//! Dropping the old [`AppState`] automatically stops its background health check tasks.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use tokio::sync::watch;
+use tracing::{error, info};
+
+use crate::balancer::{LoadBalancer, build_balancer, health};
+use crate::config::Config;
+use crate::metrics::Metrics;
+use crate::router::Router;
+
+pub type SharedState = Arc<ArcSwap<AppState>>;
+
+/// Immutable runtime snapshot swapped atomically on SIGHUP hot reloads.
+pub struct AppState {
+    pub router: Router,
+    pub request_timeout: Duration,
+    pub add_forwarded_headers: bool,
+    health_stop_tx: watch::Sender<bool>,
+}
+
+impl AppState {
+    pub fn from_config(cfg: &Config) -> Result<Self> {
+        let (health_stop_tx, health_stop_rx) = watch::channel(false);
+        let mut balancers: HashMap<String, Arc<dyn LoadBalancer>> =
+            HashMap::with_capacity(cfg.upstreams.len());
+
+        for upstream in &cfg.upstreams {
+            let balancer = build_balancer(upstream)
+                .with_context(|| format!("failed to build upstream '{}'", upstream.name))?;
+            if let Some(hc_cfg) = &upstream.health_check {
+                health::spawn_active_health_checker(
+                    upstream.name.clone(),
+                    Arc::clone(&balancer),
+                    hc_cfg.clone(),
+                    health_stop_rx.clone(),
+                );
+            }
+            balancers.insert(upstream.name.clone(), balancer);
+        }
+
+        let router = Router::from_config(&cfg.routes, &balancers)
+            .context("failed to compile routing table")?;
+
+        Ok(Self {
+            router,
+            request_timeout: cfg.request_timeout(),
+            add_forwarded_headers: cfg.server.add_forwarded_headers,
+            health_stop_tx,
+        })
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        // Signal background health checkers attached to the superseded snapshot to exit.
+        let _ = self.health_stop_tx.send(true);
+    }
+}
+
+pub fn reload_from_file(path: &PathBuf, state: &SharedState, metrics: &Metrics) -> Result<()> {
+    let new_cfg = Config::from_file(path)
+        .with_context(|| format!("failed to read config {}", path.display()))?;
+    new_cfg
+        .validate()
+        .with_context(|| format!("invalid reloaded config {}", path.display()))?;
+
+    let new_state = AppState::from_config(&new_cfg)?;
+    state.store(Arc::new(new_state));
+    metrics.inc_config_reloads();
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn spawn_sighup_reloader(
+    config_path: PathBuf,
+    state: SharedState,
+    metrics: Arc<Metrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        {
+            Ok(s) => s,
+            Err(e) => {
+                error!(error = %e, "failed to register SIGHUP handler; hot reload disabled");
+                return;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                sig = sighup.recv() => {
+                    if sig.is_none() {
+                        break;
+                    }
+                    info!(path = %config_path.display(), "received SIGHUP, reloading configuration");
+                    match reload_from_file(&config_path, &state, &metrics) {
+                        Ok(()) => info!("configuration reloaded successfully"),
+                        Err(e) => error!(error = %e, "hot reload rejected; keeping previous configuration"),
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(not(unix))]
+pub fn spawn_sighup_reloader(
+    _config_path: PathBuf,
+    _state: SharedState,
+    _metrics: Arc<Metrics>,
+    _shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {})
+}

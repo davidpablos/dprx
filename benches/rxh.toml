@@ -1,0 +1,11 @@
+[[server]]
+listen = "127.0.0.1:8080"
+connections = 4096
+match = [
+    { uri = "/lb", forward = [
+        { address = "127.0.0.1:9001", weight = 5 },
+        { address = "127.0.0.1:9002", weight = 2 },
+        { address = "127.0.0.1:9003", weight = 1 },
+    ] },
+    { uri = "/", forward = "127.0.0.1:9001" },
+]

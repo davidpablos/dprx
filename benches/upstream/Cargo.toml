@@ -1,0 +1,14 @@
+[package]
+name = "dprx-bench-upstream"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "macros"] }
