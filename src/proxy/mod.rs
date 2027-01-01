@@ -36,7 +36,7 @@ use http::uri::{PathAndQuery, Scheme, Uri};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version, header};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::balancer::Selection;
 use crate::config::reload::SharedState;
@@ -191,13 +191,18 @@ pub async fn handle_request(
     ctx: Arc<ProxyContext>,
 ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
     ctx.metrics.inc_requests();
-    let started_at = if ctx.metrics.latency_enabled() {
+    let snapshot = ctx.state.load();
+    let access_log = snapshot.access_log;
+    let started_at = if ctx.metrics.latency_enabled() || access_log {
         Some(Instant::now())
     } else {
         None
     };
-
-    let snapshot = ctx.state.load();
+    let access_req = if access_log {
+        Some((req.method().clone(), req.uri().path().to_string()))
+    } else {
+        None
+    };
 
     // 1. ACME HTTP-01 challenge responder (served on plain HTTP before redirects or routing).
     if ctx.proto == "http"
@@ -210,10 +215,15 @@ pub async fn handle_request(
             Some(key_auth) => errors::acme_challenge_response(key_auth),
             None => errors::not_found(),
         };
-        ctx.metrics.record_status(resp.status());
-        if let Some(t0) = started_at {
-            ctx.metrics.record_latency(t0.elapsed());
-        }
+        record_completion(
+            &ctx,
+            peer_addr,
+            resp.status(),
+            started_at,
+            access_req.as_ref(),
+            "acme",
+            None,
+        );
         return Ok(resp);
     }
 
@@ -236,10 +246,15 @@ pub async fn handle_request(
                 _ => format!("https://{host}{pq}"),
             };
             let resp = errors::permanent_redirect(&location);
-            ctx.metrics.record_status(resp.status());
-            if let Some(t0) = started_at {
-                ctx.metrics.record_latency(t0.elapsed());
-            }
+            record_completion(
+                &ctx,
+                peer_addr,
+                resp.status(),
+                started_at,
+                access_req.as_ref(),
+                "redirect",
+                None,
+            );
             return Ok(resp);
         }
     }
@@ -250,10 +265,15 @@ pub async fn handle_request(
         if let RateLimitDecision::Limited { retry_after_secs } = rl.check(client_ip) {
             ctx.metrics.inc_rate_limited();
             let resp = errors::too_many_requests(retry_after_secs);
-            ctx.metrics.record_status(resp.status());
-            if let Some(t0) = started_at {
-                ctx.metrics.record_latency(t0.elapsed());
-            }
+            record_completion(
+                &ctx,
+                peer_addr,
+                resp.status(),
+                started_at,
+                access_req.as_ref(),
+                "rate_limit",
+                None,
+            );
             return Ok(resp);
         }
     }
@@ -268,10 +288,15 @@ pub async fn handle_request(
             .is_some_and(|len| len > limit);
         if declared_too_large || req.body().size_hint().lower() > limit {
             let resp = errors::payload_too_large();
-            ctx.metrics.record_status(resp.status());
-            if let Some(t0) = started_at {
-                ctx.metrics.record_latency(t0.elapsed());
-            }
+            record_completion(
+                &ctx,
+                peer_addr,
+                resp.status(),
+                started_at,
+                access_req.as_ref(),
+                "-",
+                None,
+            );
             return Ok(resp);
         }
     }
@@ -298,10 +323,15 @@ pub async fn handle_request(
         Some(r) => r,
         None => {
             let resp = errors::not_found();
-            ctx.metrics.record_status(resp.status());
-            if let Some(t0) = started_at {
-                ctx.metrics.record_latency(t0.elapsed());
-            }
+            record_completion(
+                &ctx,
+                peer_addr,
+                resp.status(),
+                started_at,
+                access_req.as_ref(),
+                "-",
+                None,
+            );
             return Ok(resp);
         }
     };
@@ -312,10 +342,15 @@ pub async fn handle_request(
         if let RateLimitDecision::Limited { retry_after_secs } = rl.check(client_ip) {
             ctx.metrics.inc_rate_limited();
             let resp = errors::too_many_requests(retry_after_secs);
-            ctx.metrics.record_status(resp.status());
-            if let Some(t0) = started_at {
-                ctx.metrics.record_latency(t0.elapsed());
-            }
+            record_completion(
+                &ctx,
+                peer_addr,
+                resp.status(),
+                started_at,
+                access_req.as_ref(),
+                &route.upstream_name,
+                None,
+            );
             return Ok(resp);
         }
     }
@@ -381,11 +416,16 @@ pub async fn handle_request(
             Some(sel) => sel,
             None => {
                 let resp = errors::service_unavailable();
-                ctx.metrics.record_status(resp.status());
                 route.upstream_metrics.record_status(resp.status());
-                if let Some(t0) = started_at {
-                    ctx.metrics.record_latency(t0.elapsed());
-                }
+                record_completion(
+                    &ctx,
+                    peer_addr,
+                    resp.status(),
+                    started_at,
+                    access_req.as_ref(),
+                    &route.upstream_name,
+                    req_id.as_ref(),
+                );
                 return Ok(attach_req_id(resp, req_id));
             }
         };
@@ -400,11 +440,16 @@ pub async fn handle_request(
                 Ok(u) => u,
                 Err(_) => {
                     let resp = errors::bad_gateway();
-                    ctx.metrics.record_status(resp.status());
                     route.upstream_metrics.record_status(resp.status());
-                    if let Some(t0) = started_at {
-                        ctx.metrics.record_latency(t0.elapsed());
-                    }
+                    record_completion(
+                        &ctx,
+                        peer_addr,
+                        resp.status(),
+                        started_at,
+                        access_req.as_ref(),
+                        &route.upstream_name,
+                        req_id.as_ref(),
+                    );
                     return Ok(attach_req_id(resp, req_id));
                 }
             };
@@ -432,11 +477,16 @@ pub async fn handle_request(
                 Ok(u) => u,
                 Err(_) => {
                     let resp = errors::bad_gateway();
-                    ctx.metrics.record_status(resp.status());
                     route.upstream_metrics.record_status(resp.status());
-                    if let Some(t0) = started_at {
-                        ctx.metrics.record_latency(t0.elapsed());
-                    }
+                    record_completion(
+                        &ctx,
+                        peer_addr,
+                        resp.status(),
+                        started_at,
+                        access_req.as_ref(),
+                        &route.upstream_name,
+                        req_id.as_ref(),
+                    );
                     return Ok(attach_req_id(resp, req_id));
                 }
             };
@@ -458,11 +508,16 @@ pub async fn handle_request(
             r
         } else {
             let resp = errors::bad_gateway();
-            ctx.metrics.record_status(resp.status());
             route.upstream_metrics.record_status(resp.status());
-            if let Some(t0) = started_at {
-                ctx.metrics.record_latency(t0.elapsed());
-            }
+            record_completion(
+                &ctx,
+                peer_addr,
+                resp.status(),
+                started_at,
+                access_req.as_ref(),
+                &route.upstream_name,
+                req_id.as_ref(),
+            );
             return Ok(attach_req_id(resp, req_id));
         };
 
@@ -477,11 +532,16 @@ pub async fn handle_request(
             Ok(Err(err)) => {
                 if is_body_limit_error(&err) {
                     let resp = errors::payload_too_large();
-                    ctx.metrics.record_status(resp.status());
                     route.upstream_metrics.record_status(resp.status());
-                    if let Some(t0) = started_at {
-                        ctx.metrics.record_latency(t0.elapsed());
-                    }
+                    record_completion(
+                        &ctx,
+                        peer_addr,
+                        resp.status(),
+                        started_at,
+                        access_req.as_ref(),
+                        &route.upstream_name,
+                        req_id.as_ref(),
+                    );
                     return Ok(attach_req_id(resp, req_id));
                 }
 
@@ -502,11 +562,16 @@ pub async fn handle_request(
                 ctx.metrics.inc_upstream_errors();
                 route.upstream_metrics.inc_errors();
                 let resp = errors::bad_gateway();
-                ctx.metrics.record_status(resp.status());
                 route.upstream_metrics.record_status(resp.status());
-                if let Some(t0) = started_at {
-                    ctx.metrics.record_latency(t0.elapsed());
-                }
+                record_completion(
+                    &ctx,
+                    peer_addr,
+                    resp.status(),
+                    started_at,
+                    access_req.as_ref(),
+                    &route.upstream_name,
+                    req_id.as_ref(),
+                );
                 return Ok(attach_req_id(resp, req_id));
             }
             Err(_) => {
@@ -518,21 +583,31 @@ pub async fn handle_request(
                 ctx.metrics.inc_upstream_timeouts();
                 route.upstream_metrics.inc_timeouts();
                 let resp = errors::gateway_timeout();
-                ctx.metrics.record_status(resp.status());
                 route.upstream_metrics.record_status(resp.status());
-                if let Some(t0) = started_at {
-                    ctx.metrics.record_latency(t0.elapsed());
-                }
+                record_completion(
+                    &ctx,
+                    peer_addr,
+                    resp.status(),
+                    started_at,
+                    access_req.as_ref(),
+                    &route.upstream_name,
+                    req_id.as_ref(),
+                );
                 return Ok(attach_req_id(resp, req_id));
             }
         };
 
         let status = resp.status();
-        ctx.metrics.record_status(status);
         route.upstream_metrics.record_status(status);
-        if let Some(t0) = started_at {
-            ctx.metrics.record_latency(t0.elapsed());
-        }
+        record_completion(
+            &ctx,
+            peer_addr,
+            status,
+            started_at,
+            access_req.as_ref(),
+            &route.upstream_name,
+            req_id.as_ref(),
+        );
 
         if status == StatusCode::SWITCHING_PROTOCOLS
             && let Some(client_upgrade) = client_on_upgrade
@@ -564,6 +639,39 @@ pub async fn handle_request(
 
         let resp = resp.map(|body| ProxyBody::Stream(TrackedIncoming::new(body, selection)));
         return Ok(attach_req_id(resp, req_id));
+    }
+}
+
+#[inline]
+fn record_completion(
+    ctx: &ProxyContext,
+    peer_addr: SocketAddr,
+    status: StatusCode,
+    started_at: Option<Instant>,
+    access_req: Option<&(Method, String)>,
+    upstream: &str,
+    req_id: Option<&HeaderValue>,
+) {
+    ctx.metrics.record_status(status);
+    if let Some(t0) = started_at {
+        let elapsed = t0.elapsed();
+        if ctx.metrics.latency_enabled() {
+            ctx.metrics.record_latency(elapsed);
+        }
+        if let Some((method, path)) = access_req {
+            info!(
+                target: "dprx::access",
+                peer = %peer_addr.ip(),
+                proto = ctx.proto,
+                method = %method,
+                path = %path,
+                upstream,
+                status = status.as_u16(),
+                latency_ms = elapsed.as_secs_f64() * 1000.0,
+                req_id = req_id.and_then(|v| v.to_str().ok()).unwrap_or("-"),
+                "access"
+            );
+        }
     }
 }
 

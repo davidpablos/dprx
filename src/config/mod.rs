@@ -74,6 +74,10 @@ pub struct ServerConfig {
     /// Inject or preserve `X-Request-Id` on every proxied request and response.
     #[serde(default)]
     pub request_id: bool,
+    /// Emit structured per-request access logs via `tracing` (`target = "dprx::access"`).
+    /// Disabled by default for zero hot-path logging overhead.
+    #[serde(default)]
+    pub access_log: bool,
     /// Optional global per-IP rate limiter (GCRA).
     #[serde(default)]
     pub rate_limit: Option<RateLimitConfig>,

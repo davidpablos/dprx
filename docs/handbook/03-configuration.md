@@ -23,6 +23,7 @@ See the full annotated example in [`dprx.example.toml`](../../dprx.example.toml)
 | `max_connections` | `Option<usize>` | `None` | Optional global cap on concurrent client connections (`Semaphore`). Excess connections are dropped immediately. |
 | `max_body_size` | `Option<u64>` | `None` | Optional maximum request body size in bytes (`413 Payload Too Large` on `Content-Length` and streaming chunked bodies). |
 | `request_id` | `bool` | `false` | Preserves incoming `X-Request-Id` or generates a 128-bit hex ID, forwards it upstream, and echoes it on the response. |
+| `access_log` | `bool` | `false` | Emits structured per-request access logs (`target = "dprx::access"`, `RUST_LOG=info`) with method, path, upstream, status, latency, and `req_id`. |
 | `redirect_http_to_https` | `bool` | `false` | Redirects plain HTTP requests to `https://` with `308 Permanent Redirect` (always exempts `/.well-known/acme-challenge/*`). |
 | `https_redirect_port` | `Option<u16>` | `None` | Optional non-443 port appended to HTTPS redirect URLs (omit for default port 443). |
 | `rate_limit` | `Option<table>` | `None` | Optional global GCRA per-IP rate limiter (`requests_per_second`, `burst`, `max_tracked_ips`, `trust_forwarded_for`). |

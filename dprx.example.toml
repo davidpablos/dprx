@@ -24,6 +24,8 @@ max_connections = 10000
 max_body_size = 10485760
 # Preserve or generate X-Request-Id header on requests and responses
 request_id = true
+# Emit structured per-request access logs via tracing (target = "dprx::access", disabled by default)
+access_log = false
 # Redirect plain HTTP requests to HTTPS with 308 (always exempts /.well-known/acme-challenge/*)
 redirect_http_to_https = false
 # Optional non-443 port for redirect_http_to_https (omit for default 443)

@@ -21,6 +21,7 @@ use crate::proxy::rate_limit::IpRateLimiter;
 #[derive(Clone)]
 pub struct CompiledRoute {
     pub upstream: Arc<dyn LoadBalancer>,
+    pub upstream_name: Arc<str>,
     pub upstream_metrics: Arc<UpstreamMetrics>,
     pub rate_limiter: Option<Arc<IpRateLimiter>>,
     pub prefix: String,
@@ -51,6 +52,7 @@ impl Router {
             let rate_limiter = route.rate_limit.as_ref().map(IpRateLimiter::from_config);
             let compiled = CompiledRoute {
                 upstream: Arc::clone(&entry.balancer),
+                upstream_name: Arc::from(route.upstream.as_str()),
                 upstream_metrics: Arc::clone(&entry.metrics),
                 rate_limiter,
                 prefix: prefix.clone(),

@@ -54,3 +54,18 @@ sudo sysctl -w net.ipv4.tcp_max_syn_backlog=16384
 sudo sysctl -w net.ipv4.ip_local_port_range="10240 65535"
 sudo sysctl -w net.ipv4.tcp_tw_reuse=1
 ```
+
+## Deploying with `systemd`
+
+A hardened `systemd` unit is provided in [`deploy/dprx.service`](../../deploy/dprx.service). It binds ports `80`/`443` via `CAP_NET_BIND_SERVICE` without running as `root`, validates `dprx.toml` before startup, and supports zero-downtime `systemctl reload dprx` (`SIGHUP`):
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin dprx
+sudo mkdir -p /etc/dprx /var/lib/dprx/acme
+sudo chown -R dprx:dprx /var/lib/dprx
+sudo cp target/release/dprx /usr/local/bin/dprx
+sudo cp dprx.example.toml /etc/dprx/dprx.toml
+sudo cp deploy/dprx.service /etc/systemd/system/dprx.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now dprx
+```

@@ -1822,11 +1822,13 @@ async fn acme_http01_end_to_end_issues_and_serves_live_tls_cert() {
     let acme_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let acme_addr = acme_listener.local_addr().unwrap();
     let authz_valid = Arc::new(AtomicUsize::new(0));
+    let new_order_attempts = Arc::new(AtomicUsize::new(0));
     let issued_cert_pem: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let ca_cert_srv = Arc::clone(&ca_cert);
     let ca_key_srv = Arc::clone(&ca_key);
     let authz_valid_srv = Arc::clone(&authz_valid);
+    let order_attempts_srv = Arc::clone(&new_order_attempts);
     let issued_srv = Arc::clone(&issued_cert_pem);
     let acme_task = tokio::spawn(async move {
         let base = format!("http://{acme_addr}");
@@ -1836,6 +1838,7 @@ async fn acme_http01_end_to_end_issues_and_serves_live_tls_cert() {
             let ca_cert = Arc::clone(&ca_cert_srv);
             let ca_key = Arc::clone(&ca_key_srv);
             let authz_valid = Arc::clone(&authz_valid_srv);
+            let order_attempts = Arc::clone(&order_attempts_srv);
             let issued = Arc::clone(&issued_srv);
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
@@ -1844,6 +1847,7 @@ async fn acme_http01_end_to_end_issues_and_serves_live_tls_cert() {
                     let ca_cert = Arc::clone(&ca_cert);
                     let ca_key = Arc::clone(&ca_key);
                     let authz_valid = Arc::clone(&authz_valid);
+                    let order_attempts = Arc::clone(&order_attempts);
                     let issued = Arc::clone(&issued);
                     async move {
                         let path = req.uri().path().to_string();
@@ -1867,14 +1871,28 @@ async fn acme_http01_end_to_end_issues_and_serves_live_tls_cert() {
                                 .header(header::LOCATION, format!("{base}/acct/1"))
                                 .body(Full::new(Bytes::from_static(b"{\"status\":\"valid\"}")))
                                 .unwrap(),
-                            "/new-order" => Response::builder()
-                                .status(StatusCode::CREATED)
-                                .header("replay-nonce", "nonce-3")
-                                .header(header::LOCATION, format!("{base}/order/1"))
-                                .body(Full::new(Bytes::from(format!(
-                                    r#"{{"status":"pending","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1"}}"#
-                                ))))
-                                .unwrap(),
+                            "/new-order" => {
+                                // Simulate RFC 8555 §6.5 badNonce on first attempt to verify auto-retry.
+                                if order_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("replay-nonce", "nonce-3-fresh")
+                                        .header(header::CONTENT_TYPE, "application/problem+json")
+                                        .body(Full::new(Bytes::from_static(
+                                            b"{\"type\":\"urn:ietf:params:acme:error:badNonce\",\"detail\":\"stale nonce\"}",
+                                        )))
+                                        .unwrap()
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::CREATED)
+                                        .header("replay-nonce", "nonce-3")
+                                        .header(header::LOCATION, format!("{base}/order/1"))
+                                        .body(Full::new(Bytes::from(format!(
+                                            r#"{{"status":"pending","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1"}}"#
+                                        ))))
+                                        .unwrap()
+                                }
+                            }
                             "/authz/1" => {
                                 let st = if authz_valid.load(Ordering::SeqCst) == 1 {
                                     "valid"
@@ -2036,6 +2054,11 @@ upstream = "main"
         metrics.acme_cert_renewals_total(),
         1,
         "ACME manager should have issued and installed the certificate"
+    );
+    assert_eq!(
+        new_order_attempts.load(Ordering::SeqCst),
+        2,
+        "ACME client should have transparently retried badNonce once"
     );
     assert!(cache_dir.path().join("acme.test.crt.pem").exists());
     assert!(cache_dir.path().join("acme.test.key.pem").exists());

@@ -393,6 +393,7 @@ fn persist_cert(cache_dir: &Path, domain: &str, cert_pem: &str, key_pem: &str) -
 struct AcmeHttpClient {
     cache_dir: PathBuf,
     directory_url: String,
+    new_nonce_url: Option<String>,
     key_pair: EcdsaKeyPair,
     account_url: Option<String>,
     nonce: Option<String>,
@@ -445,6 +446,7 @@ impl AcmeHttpClient {
         Ok(Self {
             cache_dir: cache_dir.to_path_buf(),
             directory_url: directory_url.to_string(),
+            new_nonce_url: None,
             key_pair,
             account_url,
             nonce: None,
@@ -520,6 +522,7 @@ impl AcmeHttpClient {
     }
 
     async fn fetch_nonce(&mut self, new_nonce_url: &str) -> Result<()> {
+        self.new_nonce_url = Some(new_nonce_url.to_string());
         let (status, headers, _) = self
             .raw_request(Method::HEAD, new_nonce_url, None, None)
             .await?;
@@ -541,64 +544,89 @@ impl AcmeHttpClient {
         payload: Option<&Value>,
         use_jwk: bool,
     ) -> Result<(StatusCode, http::HeaderMap, String)> {
-        let nonce = self
-            .nonce
-            .take()
-            .context("ACME client has no Replay-Nonce")?;
+        const MAX_BAD_NONCE_RETRIES: usize = 3;
 
-        let protected_obj = if use_jwk {
-            json!({
-                "alg": "ES256",
-                "jwk": self.jwk_json()?,
-                "nonce": nonce,
-                "url": url
-            })
-        } else {
-            let kid = self
-                .account_url
-                .as_deref()
-                .context("ACME account URL not initialized")?;
-            json!({
-                "alg": "ES256",
-                "kid": kid,
-                "nonce": nonce,
-                "url": url
-            })
-        };
+        for attempt in 0..=MAX_BAD_NONCE_RETRIES {
+            if self.nonce.is_none()
+                && let Some(nonce_url) = self.new_nonce_url.clone()
+            {
+                self.fetch_nonce(&nonce_url).await?;
+            }
+            let nonce = self
+                .nonce
+                .take()
+                .context("ACME client has no Replay-Nonce")?;
 
-        let protected_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&protected_obj)?);
-        let payload_b64 = match payload {
-            Some(v) => URL_SAFE_NO_PAD.encode(serde_json::to_vec(v)?),
-            None => String::new(), // RFC 8555 POST-as-GET
-        };
+            let protected_obj = if use_jwk {
+                json!({
+                    "alg": "ES256",
+                    "jwk": self.jwk_json()?,
+                    "nonce": nonce,
+                    "url": url
+                })
+            } else {
+                let kid = self
+                    .account_url
+                    .as_deref()
+                    .context("ACME account URL not initialized")?;
+                json!({
+                    "alg": "ES256",
+                    "kid": kid,
+                    "nonce": nonce,
+                    "url": url
+                })
+            };
 
-        let signing_input = format!("{protected_b64}.{payload_b64}");
-        let rng = SystemRandom::new();
-        let sig = self
-            .key_pair
-            .sign(&rng, signing_input.as_bytes())
-            .map_err(|e| anyhow!("ES256 signing failed: {e}"))?;
-        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+            let protected_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&protected_obj)?);
+            let payload_b64 = match payload {
+                Some(v) => URL_SAFE_NO_PAD.encode(serde_json::to_vec(v)?),
+                None => String::new(), // RFC 8555 POST-as-GET
+            };
 
-        let jws_body = serde_json::to_vec(&json!({
-            "protected": protected_b64,
-            "payload": payload_b64,
-            "signature": sig_b64
-        }))?;
+            let signing_input = format!("{protected_b64}.{payload_b64}");
+            let rng = SystemRandom::new();
+            let sig = self
+                .key_pair
+                .sign(&rng, signing_input.as_bytes())
+                .map_err(|e| anyhow!("ES256 signing failed: {e}"))?;
+            let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
 
-        let (status, headers, body) = self
-            .raw_request(
-                Method::POST,
-                url,
-                Some("application/jose+json"),
-                Some(Bytes::from(jws_body)),
-            )
-            .await?;
+            let jws_body = serde_json::to_vec(&json!({
+                "protected": protected_b64,
+                "payload": payload_b64,
+                "signature": sig_b64
+            }))?;
 
-        if let Some(next_nonce) = headers.get("replay-nonce").and_then(|v| v.to_str().ok()) {
-            self.nonce = Some(next_nonce.to_string());
+            let (status, headers, body) = self
+                .raw_request(
+                    Method::POST,
+                    url,
+                    Some("application/jose+json"),
+                    Some(Bytes::from(jws_body)),
+                )
+                .await?;
+
+            if let Some(next_nonce) = headers.get("replay-nonce").and_then(|v| v.to_str().ok()) {
+                self.nonce = Some(next_nonce.to_string());
+            }
+
+            // RFC 8555 §6.5: retry with the fresh Replay-Nonce when CA reports `badNonce`.
+            if status == StatusCode::BAD_REQUEST
+                && is_bad_nonce_error(&body)
+                && attempt < MAX_BAD_NONCE_RETRIES
+            {
+                debug!(
+                    url = %url,
+                    attempt = attempt + 1,
+                    "ACME CA returned badNonce, retrying with fresh Replay-Nonce"
+                );
+                continue;
+            }
+
+            return Ok((status, headers, body));
         }
-        Ok((status, headers, body))
+
+        bail!("ACME request exhausted badNonce retries for {url}")
     }
 
     async fn raw_request(
@@ -684,6 +712,13 @@ impl AcmeHttpClient {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok((status, headers, text))
     }
+}
+
+fn is_bad_nonce_error(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string))
+        .is_some_and(|t| t == "urn:ietf:params:acme:error:badNonce")
 }
 
 #[cfg(test)]
