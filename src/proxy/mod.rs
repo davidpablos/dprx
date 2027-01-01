@@ -1,21 +1,30 @@
 //! Core zero-copy streaming HTTP reverse proxy pipeline.
 //!
 //! Requests and responses stream directly through [`hyper::body::Incoming`] without
-//! buffering full payloads in RAM (`O(1)` memory per in-flight request). Using
-//! `Either<TrackedIncoming, Full<Bytes>>` avoids allocating a `BoxBody` per response.
+//! buffering full payloads in RAM (`O(1)` memory per in-flight request). Using the
+//! zero-allocation [`ProxyBody`] enum avoids boxing on the uncompressed hot path while
+//! still supporting dynamic streaming compression (`zstd`, `br`, `gzip`) when enabled.
 //!
 //! Features handled on this pipeline:
+//! - ACME HTTP-01 challenge responses (`/.well-known/acme-challenge/*`) and optional HTTP→HTTPS redirects
+//! - Global and per-route GCRA per-IP rate limiting (`429 Too Many Requests` + `Retry-After`)
 //! - HTTP/2 → HTTP/1.1 translation (`:authority` fallback + version normalization)
 //! - Fast `Content-Length` + streaming `max_body_size` enforcement (`413 Payload Too Large`)
 //! - Optional `X-Request-Id` generation and response echo
 //! - Cross-backend idempotent failover retries (`GET`/`HEAD`/`OPTIONS` with empty body)
 //! - RFC 9110 hop-by-hop stripping, RFC 7239 `Forwarded`, and HTTP `101` upgrades
+//! - Dynamic streaming response compression (`zstd` / `br` / `gzip`)
+//! - Lock-free per-upstream Prometheus metrics
 
 pub mod client;
+pub mod compress;
 pub mod errors;
 pub mod headers;
+pub mod rate_limit;
 pub mod upgrade;
 
+use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,16 +33,20 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use http::uri::{PathAndQuery, Scheme, Uri};
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version};
-use http_body_util::{Either, Full};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version, header};
+use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use tracing::debug;
 
 use crate::balancer::Selection;
 use crate::config::reload::SharedState;
 use crate::metrics::Metrics;
+use crate::router::strip_port;
+use crate::server::acme::ACME_CHALLENGE_PREFIX;
 
 use self::client::{LimitedIncoming, ReloadableClient};
+use self::compress::CompressedBody;
+use self::rate_limit::RateLimitDecision;
 
 /// Shared per-listener proxy dependencies bundled behind a single `Arc`.
 ///
@@ -47,8 +60,77 @@ pub struct ProxyContext {
     pub proto: &'static str,
 }
 
-/// Zero-allocation streaming body enum (avoids `BoxBody` heap allocation per request).
-pub type ProxyBody = Either<TrackedIncoming, Full<Bytes>>;
+/// Error type produced by [`ProxyBody`].
+#[derive(Debug)]
+pub enum ProxyBodyError {
+    Hyper(hyper::Error),
+    Io(io::Error),
+}
+
+impl fmt::Display for ProxyBodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProxyBodyError::Hyper(e) => write!(f, "{e}"),
+            ProxyBodyError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProxyBodyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ProxyBodyError::Hyper(e) => Some(e),
+            ProxyBodyError::Io(e) => Some(e),
+        }
+    }
+}
+
+/// Zero-allocation streaming body enum on the uncompressed path, with optional streaming compression.
+pub enum ProxyBody {
+    Stream(TrackedIncoming),
+    Full(Full<Bytes>),
+    Compressed(CompressedBody),
+}
+
+impl Body for ProxyBody {
+    type Data = Bytes;
+    type Error = ProxyBodyError;
+
+    #[inline]
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            ProxyBody::Stream(s) => Pin::new(s).poll_frame(cx).map_err(ProxyBodyError::Hyper),
+            ProxyBody::Full(f) => match Pin::new(f).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(infallible))) => match infallible {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            ProxyBody::Compressed(c) => Pin::new(c).poll_frame(cx).map_err(ProxyBodyError::Io),
+        }
+    }
+
+    #[inline]
+    fn is_end_stream(&self) -> bool {
+        match self {
+            ProxyBody::Stream(s) => s.is_end_stream(),
+            ProxyBody::Full(f) => f.is_end_stream(),
+            ProxyBody::Compressed(c) => c.is_end_stream(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            ProxyBody::Stream(s) => s.size_hint(),
+            ProxyBody::Full(f) => f.size_hint(),
+            ProxyBody::Compressed(c) => c.size_hint(),
+        }
+    }
+}
 
 /// Wraps Hyper's `Incoming` response body together with the backend's [`Selection`]
 /// so `least_connections` stays accurate until the very last byte of the response
@@ -117,11 +199,70 @@ pub async fn handle_request(
 
     let snapshot = ctx.state.load();
 
-    // Fast-reject oversized requests before touching routing or upstream pools.
+    // 1. ACME HTTP-01 challenge responder (served on plain HTTP before redirects or routing).
+    if ctx.proto == "http"
+        && let Some(challenges) = &snapshot.acme_challenges
+        && let Some(token) = req.uri().path().strip_prefix(ACME_CHALLENGE_PREFIX)
+        && !token.is_empty()
+        && !token.contains('/')
+    {
+        let resp = match challenges.get(token) {
+            Some(key_auth) => errors::acme_challenge_response(key_auth),
+            None => errors::not_found(),
+        };
+        ctx.metrics.record_status(resp.status());
+        if let Some(t0) = started_at {
+            ctx.metrics.record_latency(t0.elapsed());
+        }
+        return Ok(resp);
+    }
+
+    // 2. Optional HTTP -> HTTPS 308 Permanent Redirect.
+    if ctx.proto == "http" && snapshot.redirect_http_to_https {
+        let host_hdr = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.uri().authority().map(|a| a.as_str()));
+        if let Some(raw_host) = host_hdr {
+            let host = strip_port(raw_host);
+            let pq = req
+                .uri()
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/");
+            let location = match snapshot.https_redirect_port {
+                Some(port) if port != 443 => format!("https://{host}:{port}{pq}"),
+                _ => format!("https://{host}{pq}"),
+            };
+            let resp = errors::permanent_redirect(&location);
+            ctx.metrics.record_status(resp.status());
+            if let Some(t0) = started_at {
+                ctx.metrics.record_latency(t0.elapsed());
+            }
+            return Ok(resp);
+        }
+    }
+
+    // 3. Optional global per-IP rate limiter (GCRA).
+    if let Some(rl) = &snapshot.rate_limiter {
+        let client_ip = rl.extract_client_ip(peer_addr.ip(), req.headers());
+        if let RateLimitDecision::Limited { retry_after_secs } = rl.check(client_ip) {
+            ctx.metrics.inc_rate_limited();
+            let resp = errors::too_many_requests(retry_after_secs);
+            ctx.metrics.record_status(resp.status());
+            if let Some(t0) = started_at {
+                ctx.metrics.record_latency(t0.elapsed());
+            }
+            return Ok(resp);
+        }
+    }
+
+    // 4. Fast-reject oversized requests before touching routing or upstream pools.
     if let Some(limit) = snapshot.max_body_size {
         let declared_too_large = req
             .headers()
-            .get(http::header::CONTENT_LENGTH)
+            .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|len| len > limit);
@@ -135,13 +276,13 @@ pub async fn handle_request(
         }
     }
 
-    // Only extract `Host` (or HTTP/2 `:authority`) when virtual hosts, forwarded headers,
-    // or HTTP/2 `preserve_host` actually need it.
+    // 5. Only extract `Host` (or HTTP/2 `:authority`) when virtual hosts, forwarded headers,
+    //    or HTTP/2 `preserve_host` actually need it.
     let need_host = snapshot.router.has_host_routes()
         || snapshot.add_forwarded_headers
         || req.version() == Version::HTTP_2;
     let original_host: Option<HeaderValue> = if need_host {
-        if let Some(h) = req.headers().get(http::header::HOST) {
+        if let Some(h) = req.headers().get(header::HOST) {
             Some(h.clone())
         } else {
             req.uri()
@@ -165,8 +306,38 @@ pub async fn handle_request(
         }
     };
 
+    // 6. Optional per-route per-IP rate limiter.
+    if let Some(rl) = &route.rate_limiter {
+        let client_ip = rl.extract_client_ip(peer_addr.ip(), req.headers());
+        if let RateLimitDecision::Limited { retry_after_secs } = rl.check(client_ip) {
+            ctx.metrics.inc_rate_limited();
+            let resp = errors::too_many_requests(retry_after_secs);
+            ctx.metrics.record_status(resp.status());
+            if let Some(t0) = started_at {
+                ctx.metrics.record_latency(t0.elapsed());
+            }
+            return Ok(resp);
+        }
+    }
+
+    route.upstream_metrics.inc_requests();
+
     let req_id = if snapshot.request_id {
         headers::ensure_request_id(req.headers_mut())
+    } else {
+        None
+    };
+
+    let negotiated_encoding = if snapshot.compression.enabled {
+        compress::negotiate_encoding(
+            req.headers().get(header::ACCEPT_ENCODING),
+            &snapshot.compression,
+        )
+    } else {
+        None
+    };
+    let req_method_for_compress = if negotiated_encoding.is_some() {
+        Some(req.method().clone())
     } else {
         None
     };
@@ -211,6 +382,7 @@ pub async fn handle_request(
             None => {
                 let resp = errors::service_unavailable();
                 ctx.metrics.record_status(resp.status());
+                route.upstream_metrics.record_status(resp.status());
                 if let Some(t0) = started_at {
                     ctx.metrics.record_latency(t0.elapsed());
                 }
@@ -229,6 +401,7 @@ pub async fn handle_request(
                 Err(_) => {
                     let resp = errors::bad_gateway();
                     ctx.metrics.record_status(resp.status());
+                    route.upstream_metrics.record_status(resp.status());
                     if let Some(t0) = started_at {
                         ctx.metrics.record_latency(t0.elapsed());
                     }
@@ -260,6 +433,7 @@ pub async fn handle_request(
                 Err(_) => {
                     let resp = errors::bad_gateway();
                     ctx.metrics.record_status(resp.status());
+                    route.upstream_metrics.record_status(resp.status());
                     if let Some(t0) = started_at {
                         ctx.metrics.record_latency(t0.elapsed());
                     }
@@ -285,6 +459,7 @@ pub async fn handle_request(
         } else {
             let resp = errors::bad_gateway();
             ctx.metrics.record_status(resp.status());
+            route.upstream_metrics.record_status(resp.status());
             if let Some(t0) = started_at {
                 ctx.metrics.record_latency(t0.elapsed());
             }
@@ -303,6 +478,7 @@ pub async fn handle_request(
                 if is_body_limit_error(&err) {
                     let resp = errors::payload_too_large();
                     ctx.metrics.record_status(resp.status());
+                    route.upstream_metrics.record_status(resp.status());
                     if let Some(t0) = started_at {
                         ctx.metrics.record_latency(t0.elapsed());
                     }
@@ -324,8 +500,10 @@ pub async fn handle_request(
                 }
 
                 ctx.metrics.inc_upstream_errors();
+                route.upstream_metrics.inc_errors();
                 let resp = errors::bad_gateway();
                 ctx.metrics.record_status(resp.status());
+                route.upstream_metrics.record_status(resp.status());
                 if let Some(t0) = started_at {
                     ctx.metrics.record_latency(t0.elapsed());
                 }
@@ -338,8 +516,10 @@ pub async fn handle_request(
                 );
                 route.upstream.record_failure(selection.backend());
                 ctx.metrics.inc_upstream_timeouts();
+                route.upstream_metrics.inc_timeouts();
                 let resp = errors::gateway_timeout();
                 ctx.metrics.record_status(resp.status());
+                route.upstream_metrics.record_status(resp.status());
                 if let Some(t0) = started_at {
                     ctx.metrics.record_latency(t0.elapsed());
                 }
@@ -349,6 +529,7 @@ pub async fn handle_request(
 
         let status = resp.status();
         ctx.metrics.record_status(status);
+        route.upstream_metrics.record_status(status);
         if let Some(t0) = started_at {
             ctx.metrics.record_latency(t0.elapsed());
         }
@@ -360,12 +541,28 @@ pub async fn handle_request(
             ctx.metrics.inc_upgrades();
             upgrade::spawn_upgrade_tunnel(client_upgrade, upstream_upgrade, selection);
             let (parts, _body) = resp.into_parts();
-            let resp = Response::from_parts(parts, Either::Right(Full::new(Bytes::new())));
+            let resp = Response::from_parts(parts, ProxyBody::Full(Full::new(Bytes::new())));
             return Ok(attach_req_id(resp, req_id));
         }
 
         headers::strip_hop_by_hop(resp.headers_mut(), false);
-        let resp = resp.map(|body| Either::Left(TrackedIncoming::new(body, selection)));
+
+        // Apply dynamic streaming compression when negotiated and eligible.
+        if let (Some(encoding), Some(method)) = (negotiated_encoding, req_method_for_compress)
+            && compress::should_compress(&method, resp.headers(), status, &snapshot.compression)
+        {
+            compress::apply_compression_headers(resp.headers_mut(), encoding);
+            ctx.metrics.inc_compressed_responses();
+            let resp = resp.map(|body| {
+                ProxyBody::Compressed(CompressedBody::new(
+                    TrackedIncoming::new(body, selection),
+                    encoding,
+                ))
+            });
+            return Ok(attach_req_id(resp, req_id));
+        }
+
+        let resp = resp.map(|body| ProxyBody::Stream(TrackedIncoming::new(body, selection)));
         return Ok(attach_req_id(resp, req_id));
     }
 }

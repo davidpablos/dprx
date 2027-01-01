@@ -1,12 +1,14 @@
-//! Lock-free, cache-line-sharded Prometheus metrics, latency histograms, and `/metrics` server.
+//! Lock-free, cache-line-sharded Prometheus metrics, per-upstream counters, latency histograms,
+//! and `/metrics` server.
 //!
 //! # Why sharding?
 //!
 //! On multi-core machines handling 200k+ req/s, incrementing a single shared `AtomicU64`
 //! from every worker thread forces the CPU cache line to bounce constantly between L1
 //! caches (MESI invalidation traffic). By assigning each thread its own 64-byte-aligned
-//! `MetricsShard`, hot-path increments stay local to the core's L1 cache. Scraping
-//! `/metrics` is rare (cold path), so summing across all shards has negligible cost.
+//! `MetricsShard` (and matching `UpstreamMetricShard`), hot-path increments stay local to
+//! the core's L1 cache. Scraping `/metrics` is rare (cold path), so summing across all
+//! shards has negligible cost.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -22,6 +24,8 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info};
+
+use crate::config::reload::{AppState, SharedState};
 
 /// Number of cache-line-aligned metric shards (power of two for cheap indexing).
 const NUM_SHARDS: usize = 16;
@@ -69,6 +73,8 @@ struct MetricsShard {
     upstream_timeouts_total: AtomicU64,
     retries_total: AtomicU64,
     rejected_connections_total: AtomicU64,
+    rate_limited_total: AtomicU64,
+    compressed_responses_total: AtomicU64,
     upgrades_total: AtomicU64,
     tls_handshakes_total: AtomicU64,
     tls_handshake_errors_total: AtomicU64,
@@ -88,6 +94,8 @@ impl Default for MetricsShard {
             upstream_timeouts_total: AtomicU64::new(0),
             retries_total: AtomicU64::new(0),
             rejected_connections_total: AtomicU64::new(0),
+            rate_limited_total: AtomicU64::new(0),
+            compressed_responses_total: AtomicU64::new(0),
             upgrades_total: AtomicU64::new(0),
             tls_handshakes_total: AtomicU64::new(0),
             tls_handshake_errors_total: AtomicU64::new(0),
@@ -98,11 +106,109 @@ impl Default for MetricsShard {
     }
 }
 
+/// Per-shard counters for a single named upstream pool, aligned to 64-byte cache lines.
+#[repr(align(64))]
+#[derive(Default)]
+struct UpstreamMetricShard {
+    requests_total: AtomicU64,
+    responses_2xx: AtomicU64,
+    responses_4xx: AtomicU64,
+    responses_5xx: AtomicU64,
+    errors_total: AtomicU64,
+    timeouts_total: AtomicU64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UpstreamMetricsSnapshot {
+    pub requests_total: u64,
+    pub responses_2xx: u64,
+    pub responses_4xx: u64,
+    pub responses_5xx: u64,
+    pub errors_total: u64,
+    pub timeouts_total: u64,
+}
+
+/// Lock-free, cache-line-sharded metrics attached directly to each upstream pool.
+///
+/// Storing an `Arc<UpstreamMetrics>` directly on `CompiledRoute` eliminates any `HashMap`
+/// lookup or string hashing on the hot path while keeping counters alive across `SIGHUP` reloads.
+pub struct UpstreamMetrics {
+    shards: [UpstreamMetricShard; NUM_SHARDS],
+}
+
+impl Default for UpstreamMetrics {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| UpstreamMetricShard::default()),
+        }
+    }
+}
+
+impl UpstreamMetrics {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    #[inline]
+    fn current_shard(&self) -> &UpstreamMetricShard {
+        let idx = THREAD_SHARD.with(|&i| i);
+        &self.shards[idx]
+    }
+
+    #[inline]
+    pub fn inc_requests(&self) {
+        self.current_shard()
+            .requests_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_status(&self, status: StatusCode) {
+        let shard = self.current_shard();
+        let code = status.as_u16();
+        if (200..300).contains(&code) {
+            shard.responses_2xx.fetch_add(1, Ordering::Relaxed);
+        } else if (400..500).contains(&code) {
+            shard.responses_4xx.fetch_add(1, Ordering::Relaxed);
+        } else if code >= 500 {
+            shard.responses_5xx.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_errors(&self) {
+        self.current_shard()
+            .errors_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_timeouts(&self) {
+        self.current_shard()
+            .timeouts_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> UpstreamMetricsSnapshot {
+        let mut snap = UpstreamMetricsSnapshot::default();
+        for shard in &self.shards {
+            snap.requests_total += shard.requests_total.load(Ordering::Relaxed);
+            snap.responses_2xx += shard.responses_2xx.load(Ordering::Relaxed);
+            snap.responses_4xx += shard.responses_4xx.load(Ordering::Relaxed);
+            snap.responses_5xx += shard.responses_5xx.load(Ordering::Relaxed);
+            snap.errors_total += shard.errors_total.load(Ordering::Relaxed);
+            snap.timeouts_total += shard.timeouts_total.load(Ordering::Relaxed);
+        }
+        snap
+    }
+}
+
 /// Global proxy metrics container shared across all worker threads via `Arc`.
 pub struct Metrics {
     shards: [MetricsShard; NUM_SHARDS],
     active_connections: CachePadded<AtomicI64>,
     config_reloads_total: CachePadded<AtomicU64>,
+    acme_cert_renewals_total: CachePadded<AtomicU64>,
     /// Gates `Instant::now()` latency sampling so benchmarks without `/metrics` pay zero timer overhead.
     latency_enabled: AtomicBool,
 }
@@ -113,6 +219,7 @@ impl Default for Metrics {
             shards: std::array::from_fn(|_| MetricsShard::default()),
             active_connections: CachePadded(AtomicI64::new(0)),
             config_reloads_total: CachePadded(AtomicU64::new(0)),
+            acme_cert_renewals_total: CachePadded(AtomicU64::new(0)),
             latency_enabled: AtomicBool::new(false),
         }
     }
@@ -149,6 +256,8 @@ struct AggregatedMetrics {
     upstream_timeouts_total: u64,
     retries_total: u64,
     rejected_connections_total: u64,
+    rate_limited_total: u64,
+    compressed_responses_total: u64,
     upgrades_total: u64,
     tls_handshakes_total: u64,
     tls_handshake_errors_total: u64,
@@ -241,6 +350,20 @@ impl Metrics {
     }
 
     #[inline]
+    pub fn inc_rate_limited(&self) {
+        self.current_shard()
+            .rate_limited_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_compressed_responses(&self) {
+        self.current_shard()
+            .compressed_responses_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn inc_upgrades(&self) {
         self.current_shard()
             .upgrades_total
@@ -266,6 +389,13 @@ impl Metrics {
         self.config_reloads_total.0.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub fn inc_acme_renewals(&self) {
+        self.acme_cert_renewals_total
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn aggregate(&self) -> AggregatedMetrics {
         let mut total = AggregatedMetrics::default();
         for shard in &self.shards {
@@ -278,6 +408,9 @@ impl Metrics {
             total.retries_total += shard.retries_total.load(Ordering::Relaxed);
             total.rejected_connections_total +=
                 shard.rejected_connections_total.load(Ordering::Relaxed);
+            total.rate_limited_total += shard.rate_limited_total.load(Ordering::Relaxed);
+            total.compressed_responses_total +=
+                shard.compressed_responses_total.load(Ordering::Relaxed);
             total.upgrades_total += shard.upgrades_total.load(Ordering::Relaxed);
             total.tls_handshakes_total += shard.tls_handshakes_total.load(Ordering::Relaxed);
             total.tls_handshake_errors_total +=
@@ -309,6 +442,20 @@ impl Metrics {
             .sum()
     }
 
+    pub fn rate_limited_total(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.rate_limited_total.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub fn compressed_responses_total(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.compressed_responses_total.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn retries_total(&self) -> u64 {
         self.shards
             .iter()
@@ -316,14 +463,23 @@ impl Metrics {
             .sum()
     }
 
+    pub fn acme_cert_renewals_total(&self) -> u64 {
+        self.acme_cert_renewals_total.0.load(Ordering::Relaxed)
+    }
+
     pub fn active_connections(&self) -> i64 {
         self.active_connections.0.load(Ordering::Relaxed)
     }
 
-    /// Renders all metrics in Prometheus text exposition format (version 0.0.4).
+    /// Renders global metrics in Prometheus text exposition format (version 0.0.4).
     pub fn render_prometheus(&self) -> String {
+        self.render_prometheus_with_state(None)
+    }
+
+    /// Renders global and per-upstream metrics in Prometheus text exposition format (version 0.0.4).
+    pub fn render_prometheus_with_state(&self, state: Option<&AppState>) -> String {
         let agg = self.aggregate();
-        let mut out = String::with_capacity(1536);
+        let mut out = String::with_capacity(2048);
         let _ = writeln!(
             out,
             "# HELP dprx_requests_total Total HTTP requests received.\n\
@@ -370,6 +526,20 @@ impl Metrics {
         );
         let _ = writeln!(
             out,
+            "# HELP dprx_rate_limited_total Requests rejected with 429 by per-IP rate limiting.\n\
+             # TYPE dprx_rate_limited_total counter\n\
+             dprx_rate_limited_total {}",
+            agg.rate_limited_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP dprx_compressed_responses_total Responses dynamically compressed in streaming mode.\n\
+             # TYPE dprx_compressed_responses_total counter\n\
+             dprx_compressed_responses_total {}",
+            agg.compressed_responses_total
+        );
+        let _ = writeln!(
+            out,
             "# HELP dprx_active_connections Currently open client TCP connections.\n\
              # TYPE dprx_active_connections gauge\n\
              dprx_active_connections {}",
@@ -395,6 +565,13 @@ impl Metrics {
              # TYPE dprx_tls_handshake_errors_total counter\n\
              dprx_tls_handshake_errors_total {}",
             agg.tls_handshake_errors_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP dprx_acme_cert_renewals_total Certificates issued or renewed via ACME.\n\
+             # TYPE dprx_acme_cert_renewals_total counter\n\
+             dprx_acme_cert_renewals_total {}",
+            self.acme_cert_renewals_total.0.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
@@ -426,14 +603,131 @@ impl Metrics {
             agg.latency_sum_us as f64 / 1_000_000.0,
             agg.latency_count
         );
+
+        if let Some(app_state) = state
+            && !app_state.upstreams.is_empty()
+        {
+            let mut entries: Vec<_> = app_state.upstreams.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+
+            let _ = writeln!(
+                out,
+                "# HELP dprx_upstream_requests_total Total requests routed to each upstream.\n\
+                 # TYPE dprx_upstream_requests_total counter"
+            );
+            for (name, entry) in &entries {
+                let label = escape_label(name);
+                let snap = entry.metrics.snapshot();
+                let _ = writeln!(
+                    out,
+                    "dprx_upstream_requests_total{{upstream=\"{label}\"}} {}",
+                    snap.requests_total
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP dprx_upstream_responses_total Responses per upstream and HTTP status class.\n\
+                 # TYPE dprx_upstream_responses_total counter"
+            );
+            for (name, entry) in &entries {
+                let label = escape_label(name);
+                let snap = entry.metrics.snapshot();
+                let _ = writeln!(
+                    out,
+                    "dprx_upstream_responses_total{{upstream=\"{label}\",class=\"2xx\"}} {}\n\
+                     dprx_upstream_responses_total{{upstream=\"{label}\",class=\"4xx\"}} {}\n\
+                     dprx_upstream_responses_total{{upstream=\"{label}\",class=\"5xx\"}} {}",
+                    snap.responses_2xx, snap.responses_4xx, snap.responses_5xx
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP dprx_upstream_pool_errors_total Upstream connection/protocol errors per upstream.\n\
+                 # TYPE dprx_upstream_pool_errors_total counter"
+            );
+            for (name, entry) in &entries {
+                let label = escape_label(name);
+                let snap = entry.metrics.snapshot();
+                let _ = writeln!(
+                    out,
+                    "dprx_upstream_pool_errors_total{{upstream=\"{label}\"}} {}",
+                    snap.errors_total
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP dprx_upstream_pool_timeouts_total Upstream timeouts per upstream.\n\
+                 # TYPE dprx_upstream_pool_timeouts_total counter"
+            );
+            for (name, entry) in &entries {
+                let label = escape_label(name);
+                let snap = entry.metrics.snapshot();
+                let _ = writeln!(
+                    out,
+                    "dprx_upstream_pool_timeouts_total{{upstream=\"{label}\"}} {}",
+                    snap.timeouts_total
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP dprx_upstream_healthy_backends Currently available backends per upstream.\n\
+                 # TYPE dprx_upstream_healthy_backends gauge"
+            );
+            for (name, entry) in &entries {
+                let label = escape_label(name);
+                let healthy = entry
+                    .balancer
+                    .backends()
+                    .iter()
+                    .filter(|b| b.is_available())
+                    .count();
+                let _ = writeln!(
+                    out,
+                    "dprx_upstream_healthy_backends{{upstream=\"{label}\"}} {healthy}"
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP dprx_upstream_total_backends Total configured backends per upstream.\n\
+                 # TYPE dprx_upstream_total_backends gauge"
+            );
+            for (name, entry) in &entries {
+                let label = escape_label(name);
+                let total = entry.balancer.backends().len();
+                let _ = writeln!(
+                    out,
+                    "dprx_upstream_total_backends{{upstream=\"{label}\"}} {total}"
+                );
+            }
+        }
+
         out
     }
+}
+
+fn escape_label(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Spawns the optional HTTP server exposing `/metrics` and `/healthz`.
 pub fn spawn_metrics_server(
     addr: SocketAddr,
     metrics: Arc<Metrics>,
+    state: Option<SharedState>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -445,7 +739,7 @@ pub fn spawn_metrics_server(
             }
         };
         info!(addr = %addr, "metrics server listening (/metrics, /healthz)");
-        serve_metrics_listener(listener, metrics, shutdown_rx).await;
+        serve_metrics_listener(listener, metrics, state, shutdown_rx).await;
     })
 }
 
@@ -453,6 +747,7 @@ pub fn spawn_metrics_server(
 pub async fn serve_metrics_listener(
     listener: TcpListener,
     metrics: Arc<Metrics>,
+    state: Option<SharedState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -472,16 +767,24 @@ pub async fn serve_metrics_listener(
                 };
                 let _ = stream.set_nodelay(true);
                 let metrics = Arc::clone(&metrics);
+                let state = state.clone();
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                         let metrics = Arc::clone(&metrics);
+                        let state = state.clone();
                         async move {
                             let resp = match req.uri().path() {
-                                "/metrics" => Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
-                                    .body(Full::new(Bytes::from(metrics.render_prometheus()))),
+                                "/metrics" => {
+                                    let snap = state.as_ref().map(|s| s.load());
+                                    let rendered = metrics.render_prometheus_with_state(
+                                        snap.as_deref().map(|a| a.as_ref()),
+                                    );
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+                                        .body(Full::new(Bytes::from(rendered)))
+                                }
                                 "/healthz" => Response::builder()
                                     .status(StatusCode::OK)
                                     .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -514,16 +817,21 @@ mod tests {
     #[test]
     fn sharded_metrics_aggregate_accurately_across_threads() {
         let metrics = Metrics::with_latency_histogram(true);
+        let up_metrics = UpstreamMetrics::new();
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let m = Arc::clone(&metrics);
+                let um = Arc::clone(&up_metrics);
                 std::thread::spawn(move || {
                     for _ in 0..500 {
                         m.inc_requests();
                         m.record_status(StatusCode::OK);
                         m.record_latency(Duration::from_micros(750));
+                        um.inc_requests();
+                        um.record_status(StatusCode::OK);
                     }
                     m.inc_upstream_errors();
+                    um.inc_errors();
                 })
             })
             .collect();
@@ -533,6 +841,11 @@ mod tests {
         }
 
         assert_eq!(metrics.requests_total(), 4000);
+        let up_snap = up_metrics.snapshot();
+        assert_eq!(up_snap.requests_total, 4000);
+        assert_eq!(up_snap.responses_2xx, 4000);
+        assert_eq!(up_snap.errors_total, 8);
+
         let rendered = metrics.render_prometheus();
         assert!(rendered.contains("dprx_requests_total 4000"));
         assert!(rendered.contains("dprx_responses_total{class=\"2xx\"} 4000"));

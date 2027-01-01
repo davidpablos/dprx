@@ -25,12 +25,22 @@ When `metrics_listen = "127.0.0.1:9100"` is set, `dprx` enables the lock-free sh
   - `dprx_upstream_timeouts_total`
   - `dprx_retries_total`
   - `dprx_rejected_connections_total`
+  - `dprx_rate_limited_total`
+  - `dprx_compressed_responses_total`
   - `dprx_active_connections`
   - `dprx_upgrades_total`
   - `dprx_tls_handshakes_total`
   - `dprx_tls_handshake_errors_total`
+  - `dprx_acme_cert_renewals_total`
   - `dprx_config_reloads_total`
   - `dprx_request_duration_seconds_bucket` / `_sum` / `_count` (10 buckets from `0.5 ms` to `1 s` + `+Inf`)
+  - Per-upstream labeled metrics (preserved across `SIGHUP` reloads):
+    - `dprx_upstream_requests_total{upstream="<name>"}`
+    - `dprx_upstream_responses_total{upstream="<name>",class="2xx"|"4xx"|"5xx"}`
+    - `dprx_upstream_pool_errors_total{upstream="<name>"}`
+    - `dprx_upstream_pool_timeouts_total{upstream="<name>"}`
+    - `dprx_upstream_healthy_backends{upstream="<name>"}`
+    - `dprx_upstream_total_backends{upstream="<name>"}`
 
 ## Recommended Linux Tuning
 

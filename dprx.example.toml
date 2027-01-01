@@ -1,4 +1,4 @@
-# dprx example configuration
+# dprx example configuration (v0.4.0)
 # Validate with: dprx --validate -c dprx.example.toml
 
 [server]
@@ -14,7 +14,7 @@ backlog = 4096
 shutdown_timeout_secs = 30
 # Maximum time to receive HTTP request headers or complete TLS handshakes
 header_read_timeout_secs = 15
-# Optional Prometheus /metrics (with latency histograms) and /healthz endpoint
+# Optional Prometheus /metrics (global + per-upstream + latency histogram) and /healthz endpoint
 metrics_listen = "127.0.0.1:9100"
 # Append RFC 7239 Forwarded, X-Forwarded-*, and Via headers
 add_forwarded_headers = true
@@ -24,13 +24,48 @@ max_connections = 10000
 max_body_size = 10485760
 # Preserve or generate X-Request-Id header on requests and responses
 request_id = true
+# Redirect plain HTTP requests to HTTPS with 308 (always exempts /.well-known/acme-challenge/*)
+redirect_http_to_https = false
+# Optional non-443 port for redirect_http_to_https (omit for default 443)
+# https_redirect_port = 8443
 
-# Optional TLS termination + HTTP/2 (ALPN) listener (certificates hot-reload on SIGHUP)
+# Optional global GCRA per-IP rate limiting (429 Too Many Requests + Retry-After)
+# [server.rate_limit]
+# requests_per_second = 100.0
+# burst = 200
+# max_tracked_ips = 65536
+# trust_forwarded_for = false
+
+# Optional dynamic streaming response compression (zstd > br > gzip)
+[compression]
+enabled = true
+min_size_bytes = 1024
+gzip = true
+brotli = true
+zstd = true
+
+# Optional TLS termination + HTTP/2 (ALPN) + SNI multi-cert + automatic ACME (Let's Encrypt)
 # [tls]
 # listen = ["0.0.0.0:8443", "[::]:8443"]
-# cert_path = "certs/fullchain.pem"
-# key_path = "certs/privkey.pem"
 # alpn_protocols = ["h2", "http/1.1"]
+# # Optional default fallback certificate (reloaded on SIGHUP)
+# cert_path = "certs/default-fullchain.pem"
+# key_path = "certs/default-privkey.pem"
+#
+# # Optional per-domain / wildcard SNI certificates
+# [[tls.certificates]]
+# domains = ["api.example.com", "*.api.example.com"]
+# cert_path = "certs/api-fullchain.pem"
+# key_path = "certs/api-privkey.pem"
+#
+# # Optional automatic Let's Encrypt provisioning via HTTP-01 (requires an HTTP listener above)
+# [tls.acme]
+# domains = ["example.com", "www.example.com"]
+# email = "ops@example.com"
+# # directory_url = "https://acme-staging-v02.api.letsencrypt.org/directory" # use staging for testing
+# cache_dir = "/var/lib/dprx/acme"
+# renew_before_days = 30
+# check_interval_secs = 43200
 
 [pool]
 # Idle keep-alive connection lifetime in upstream pool
@@ -78,6 +113,10 @@ path_prefix = "/v1"
 upstream = "api_pool"
 strip_prefix = true
 preserve_host = false
+# Optional per-route rate limit overriding/complementing [server.rate_limit]
+# [routes.rate_limit]
+# requests_per_second = 25.0
+# burst = 50
 
 [[routes]]
 path_prefix = "/ws"

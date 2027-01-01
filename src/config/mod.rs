@@ -13,6 +13,9 @@ use http::uri::Authority;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str =
+    "https://acme-v02.api.letsencrypt.org/directory";
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to read configuration file: {0}")]
@@ -28,6 +31,8 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub compression: CompressionConfig,
     #[serde(default)]
     pub pool: PoolConfig,
     pub upstreams: Vec<UpstreamConfig>,
@@ -69,15 +74,104 @@ pub struct ServerConfig {
     /// Inject or preserve `X-Request-Id` on every proxied request and response.
     #[serde(default)]
     pub request_id: bool,
+    /// Optional global per-IP rate limiter (GCRA).
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
+    /// When `true`, plain HTTP requests (except `/.well-known/acme-challenge/*`) receive
+    /// a `308 Permanent Redirect` to `https://`.
+    #[serde(default)]
+    pub redirect_http_to_https: bool,
+    /// Optional HTTPS port included in `redirect_http_to_https` Location URLs (omit for default 443).
+    #[serde(default)]
+    pub https_redirect_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct RateLimitConfig {
+    /// Sustained requests per second permitted per client IP.
+    pub requests_per_second: f64,
+    /// Maximum burst size permitted before returning `429 Too Many Requests`.
+    pub burst: u32,
+    /// Upper bound on tracked distinct client IPs to prevent unbounded memory growth.
+    #[serde(default = "default_max_tracked_ips")]
+    pub max_tracked_ips: usize,
+    /// If `true`, extracts the leftmost IP from `X-Forwarded-For` when present.
+    /// Leave `false` when `dprx` faces the public internet directly so clients cannot spoof IPs.
+    #[serde(default)]
+    pub trust_forwarded_for: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CompressionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_compression_min_size")]
+    pub min_size_bytes: u64,
+    #[serde(default = "default_true")]
+    pub gzip: bool,
+    #[serde(default = "default_true")]
+    pub brotli: bool,
+    #[serde(default = "default_true")]
+    pub zstd: bool,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_size_bytes: default_compression_min_size(),
+            gzip: true,
+            brotli: true,
+            zstd: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TlsConfig {
     pub listen: Vec<SocketAddr>,
-    pub cert_path: PathBuf,
-    pub key_path: PathBuf,
+    /// Optional default fallback certificate PEM path (backward compatible with single-cert configs).
+    #[serde(default)]
+    pub cert_path: Option<PathBuf>,
+    /// Optional default fallback private key PEM path.
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
+    /// Optional list of domain-specific certificates resolved via TLS SNI (supports `*.example.com`).
+    #[serde(default)]
+    pub certificates: Vec<TlsCertificateConfig>,
+    /// Optional automatic ACME (Let's Encrypt) certificate provisioning via HTTP-01.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
     #[serde(default = "default_alpn_protocols")]
     pub alpn_protocols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TlsCertificateConfig {
+    /// Exact hostnames (e.g. `"api.example.com"`) or single-label wildcards (`"*.example.com"`).
+    pub domains: Vec<String>,
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AcmeConfig {
+    /// Domain names to obtain and auto-renew via ACME HTTP-01.
+    pub domains: Vec<String>,
+    /// Contact email registered with the ACME CA (e.g. `"ops@example.com"`).
+    pub email: String,
+    /// ACME v2 directory URL (defaults to Let's Encrypt production).
+    #[serde(default = "default_acme_directory")]
+    pub directory_url: String,
+    /// Persistent directory for ACME account keys and issued certificates.
+    #[serde(default = "default_acme_cache_dir")]
+    pub cache_dir: PathBuf,
+    /// Renew certificates when fewer than this many days remain before expiry.
+    #[serde(default = "default_acme_renew_before_days")]
+    pub renew_before_days: u64,
+    /// How often (in seconds) the background renewal task checks certificate expiry.
+    #[serde(default = "default_acme_check_interval_secs")]
+    pub check_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -166,6 +260,9 @@ pub struct RouteConfig {
     pub strip_prefix: bool,
     #[serde(default)]
     pub preserve_host: bool,
+    /// Optional per-route per-IP rate limiter overriding or complementing `server.rate_limit`.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 fn default_backlog() -> u32 {
@@ -180,8 +277,26 @@ fn default_header_read_timeout_secs() -> u64 {
 fn default_true() -> bool {
     true
 }
+fn default_max_tracked_ips() -> usize {
+    65_536
+}
+fn default_compression_min_size() -> u64 {
+    1024
+}
 fn default_alpn_protocols() -> Vec<String> {
     vec!["h2".to_string(), "http/1.1".to_string()]
+}
+fn default_acme_directory() -> String {
+    LETS_ENCRYPT_PRODUCTION_DIRECTORY.to_string()
+}
+fn default_acme_cache_dir() -> PathBuf {
+    PathBuf::from(".dprx-acme")
+}
+fn default_acme_renew_before_days() -> u64 {
+    30
+}
+fn default_acme_check_interval_secs() -> u64 {
+    12 * 60 * 60
 }
 fn default_idle_timeout_secs() -> u64 {
     90
@@ -218,6 +333,25 @@ fn default_hc_timeout_ms() -> u64 {
 }
 fn default_hc_threshold() -> u32 {
     2
+}
+
+fn validate_rate_limit(rl: &RateLimitConfig, context: &str) -> Result<(), ConfigError> {
+    if !rl.requests_per_second.is_finite() || rl.requests_per_second <= 0.0 {
+        return Err(ConfigError::Validation(format!(
+            "{context}.requests_per_second must be a finite number > 0"
+        )));
+    }
+    if rl.burst == 0 {
+        return Err(ConfigError::Validation(format!(
+            "{context}.burst must be >= 1"
+        )));
+    }
+    if rl.max_tracked_ips < 64 {
+        return Err(ConfigError::Validation(format!(
+            "{context}.max_tracked_ips must be >= 64"
+        )));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -297,24 +431,131 @@ impl Config {
             ));
         }
 
+        if let Some(rl) = &self.server.rate_limit {
+            validate_rate_limit(rl, "server.rate_limit")?;
+        }
+
+        if self.compression.enabled
+            && !self.compression.gzip
+            && !self.compression.brotli
+            && !self.compression.zstd
+        {
+            return Err(ConfigError::Validation(
+                "compression.enabled is true but all codecs (gzip, brotli, zstd) are disabled"
+                    .into(),
+            ));
+        }
+
         if let Some(tls) = &self.tls {
             if tls.listen.is_empty() {
                 return Err(ConfigError::Validation(
                     "tls.listen must contain at least one address when [tls] is set".into(),
                 ));
             }
-            if !tls.cert_path.exists() {
-                return Err(ConfigError::Validation(format!(
-                    "tls.cert_path '{}' does not exist",
-                    tls.cert_path.display()
-                )));
+            match (&tls.cert_path, &tls.key_path) {
+                (Some(cert), Some(key)) => {
+                    if !cert.exists() {
+                        return Err(ConfigError::Validation(format!(
+                            "tls.cert_path '{}' does not exist",
+                            cert.display()
+                        )));
+                    }
+                    if !key.exists() {
+                        return Err(ConfigError::Validation(format!(
+                            "tls.key_path '{}' does not exist",
+                            key.display()
+                        )));
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(ConfigError::Validation(
+                        "tls.cert_path and tls.key_path must both be set or both omitted".into(),
+                    ));
+                }
             }
-            if !tls.key_path.exists() {
-                return Err(ConfigError::Validation(format!(
-                    "tls.key_path '{}' does not exist",
-                    tls.key_path.display()
-                )));
+
+            for (idx, cert) in tls.certificates.iter().enumerate() {
+                if cert.domains.is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "tls.certificates[{idx}].domains must not be empty"
+                    )));
+                }
+                for domain in &cert.domains {
+                    let trimmed = domain.trim();
+                    if trimmed.is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "tls.certificates[{idx}].domains contains an empty entry"
+                        )));
+                    }
+                }
+                if !cert.cert_path.exists() {
+                    return Err(ConfigError::Validation(format!(
+                        "tls.certificates[{idx}].cert_path '{}' does not exist",
+                        cert.cert_path.display()
+                    )));
+                }
+                if !cert.key_path.exists() {
+                    return Err(ConfigError::Validation(format!(
+                        "tls.certificates[{idx}].key_path '{}' does not exist",
+                        cert.key_path.display()
+                    )));
+                }
             }
+
+            if let Some(acme) = &tls.acme {
+                if acme.domains.is_empty() {
+                    return Err(ConfigError::Validation(
+                        "tls.acme.domains must contain at least one domain".into(),
+                    ));
+                }
+                for domain in &acme.domains {
+                    let trimmed = domain.trim();
+                    if trimmed.is_empty() {
+                        return Err(ConfigError::Validation(
+                            "tls.acme.domains contains an empty domain".into(),
+                        ));
+                    }
+                    if trimmed.starts_with("*.") {
+                        return Err(ConfigError::Validation(format!(
+                            "tls.acme.domains entry '{trimmed}' cannot be a wildcard with HTTP-01 challenge"
+                        )));
+                    }
+                }
+                if acme.email.trim().is_empty() {
+                    return Err(ConfigError::Validation(
+                        "tls.acme.email must not be empty".into(),
+                    ));
+                }
+                if !acme.directory_url.starts_with("https://")
+                    && !acme.directory_url.starts_with("http://")
+                {
+                    return Err(ConfigError::Validation(
+                        "tls.acme.directory_url must start with 'https://' or 'http://'".into(),
+                    ));
+                }
+                if acme.check_interval_secs == 0 {
+                    return Err(ConfigError::Validation(
+                        "tls.acme.check_interval_secs must be > 0".into(),
+                    ));
+                }
+                if self.server.listen.is_empty() {
+                    return Err(ConfigError::Validation(
+                        "tls.acme requires at least one HTTP listener in server.listen to serve HTTP-01 challenges"
+                            .into(),
+                    ));
+                }
+            }
+
+            let has_default = tls.cert_path.is_some();
+            let has_sni = !tls.certificates.is_empty();
+            let has_acme = tls.acme.is_some();
+            if !has_default && !has_sni && !has_acme {
+                return Err(ConfigError::Validation(
+                    "[tls] requires cert_path/key_path, [[tls.certificates]], or [tls.acme]".into(),
+                ));
+            }
+
             for proto in &tls.alpn_protocols {
                 if proto != "h2" && proto != "http/1.1" {
                     return Err(ConfigError::Validation(format!(
@@ -419,6 +660,9 @@ impl Config {
                     route.path_prefix, route.upstream
                 )));
             }
+            if let Some(rl) = &route.rate_limit {
+                validate_rate_limit(rl, &format!("route '{}'.rate_limit", route.path_prefix))?;
+            }
             let normalized_host = route.host.as_deref().map(|h| h.to_ascii_lowercase());
             let normalized_prefix = normalize_prefix(&route.path_prefix);
             if !seen_routes.insert((normalized_host, normalized_prefix)) {
@@ -467,6 +711,7 @@ upstream = "backend"
         assert_eq!(cfg.server.backlog, 4096);
         assert_eq!(cfg.server.runtime, RuntimeMode::MultiThread);
         assert!(cfg.server.add_forwarded_headers);
+        assert!(!cfg.compression.enabled);
         assert_eq!(cfg.pool.read_buffer_bytes, Some(64 * 1024));
         assert_eq!(cfg.pool.max_retries, 1);
         assert_eq!(cfg.upstreams[0].algorithm, Algorithm::RoundRobin);
@@ -586,5 +831,42 @@ path_prefix = "/"
 upstream = "b"
 "#;
         assert!(Config::from_toml_str(bad_tls).unwrap().validate().is_err());
+
+        let bad_rl = r#"
+[server]
+listen = ["127.0.0.1:8080"]
+[server.rate_limit]
+requests_per_second = 0.0
+burst = 10
+[[upstreams]]
+name = "b"
+targets = [{ address = "127.0.0.1:9001" }]
+[[routes]]
+path_prefix = "/"
+upstream = "b"
+"#;
+        assert!(Config::from_toml_str(bad_rl).unwrap().validate().is_err());
+
+        let bad_acme_wildcard = r#"
+[server]
+listen = ["127.0.0.1:8080"]
+[tls]
+listen = ["127.0.0.1:8443"]
+[tls.acme]
+domains = ["*.example.com"]
+email = "ops@example.com"
+[[upstreams]]
+name = "b"
+targets = [{ address = "127.0.0.1:9001" }]
+[[routes]]
+path_prefix = "/"
+upstream = "b"
+"#;
+        assert!(
+            Config::from_toml_str(bad_acme_wildcard)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 }

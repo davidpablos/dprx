@@ -1,17 +1,17 @@
-//! Static plain-text HTTP error responses (`404`, `413`, `502`, `503`, `504`) with zero heap allocation.
+//! Static plain-text HTTP error, redirect, rate-limit, and ACME challenge responses.
 
 use bytes::Bytes;
-use http::{Response, StatusCode, header};
-use http_body_util::{Either, Full};
+use http::{HeaderValue, Response, StatusCode, header};
+use http_body_util::Full;
 
 use super::ProxyBody;
 
 fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<ProxyBody> {
-    let mut resp = Response::new(Either::Right(Full::new(Bytes::from_static(body))));
+    let mut resp = Response::new(ProxyBody::Full(Full::new(Bytes::from_static(body))));
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+        HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     resp
 }
@@ -24,6 +24,15 @@ pub fn not_found() -> Response<ProxyBody> {
 #[inline]
 pub fn payload_too_large() -> Response<ProxyBody> {
     plain_response(StatusCode::PAYLOAD_TOO_LARGE, b"413 Payload Too Large\n")
+}
+
+#[inline]
+pub fn too_many_requests(retry_after_secs: u64) -> Response<ProxyBody> {
+    let mut resp = plain_response(StatusCode::TOO_MANY_REQUESTS, b"429 Too Many Requests\n");
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 #[inline]
@@ -42,4 +51,25 @@ pub fn service_unavailable() -> Response<ProxyBody> {
 #[inline]
 pub fn gateway_timeout() -> Response<ProxyBody> {
     plain_response(StatusCode::GATEWAY_TIMEOUT, b"504 Gateway Timeout\n")
+}
+
+/// Returns a `308 Permanent Redirect` to `location` (used by `redirect_http_to_https`).
+pub fn permanent_redirect(location: &str) -> Response<ProxyBody> {
+    let mut resp = Response::new(ProxyBody::Full(Full::new(Bytes::new())));
+    *resp.status_mut() = StatusCode::PERMANENT_REDIRECT;
+    if let Ok(val) = HeaderValue::from_str(location) {
+        resp.headers_mut().insert(header::LOCATION, val);
+    }
+    resp
+}
+
+/// Returns a `200 OK` plain-text response carrying an ACME HTTP-01 key authorization.
+pub fn acme_challenge_response(key_auth: String) -> Response<ProxyBody> {
+    let mut resp = Response::new(ProxyBody::Full(Full::new(Bytes::from(key_auth))));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp
 }

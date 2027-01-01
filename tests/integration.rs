@@ -868,7 +868,7 @@ async fn metrics_endpoint_exposes_prometheus_counters() {
     metrics.inc_requests();
     metrics.record_status(StatusCode::OK);
     let (tx, rx) = watch::channel(false);
-    let task = tokio::spawn(serve_metrics_listener(listener, metrics, rx));
+    let task = tokio::spawn(serve_metrics_listener(listener, metrics, None, rx));
 
     let req = Request::builder()
         .uri("/metrics")
@@ -1164,7 +1164,7 @@ upstream = "main"
     ))
     .unwrap();
     let prev = proxy.state.load();
-    let next_state = AppState::from_config_with_prev(&cfg_b, Some(&prev)).unwrap();
+    let next_state = AppState::from_config_with_prev(&cfg_b, Some(&prev), None).unwrap();
     proxy.state.store(Arc::new(next_state));
 
     // New TLS connections must immediately present cert B.
@@ -1446,5 +1446,758 @@ upstream = "main"
     assert!(rendered.contains("dprx_request_duration_seconds_bucket{le=\"+Inf\"} 3"));
     assert!(rendered.contains("dprx_request_duration_seconds_count 3"));
 
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn sni_multi_certificate_resolves_exact_wildcard_and_default() {
+    let up = spawn_echo_upstream("sni-up").await;
+    let dir = TempDir::new().unwrap();
+
+    let write_cert = |name: &str, san: &str| -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+        let ck = rcgen::generate_simple_self_signed(vec![san.to_string()]).unwrap();
+        let cert_p = dir.path().join(format!("{name}.crt.pem"));
+        let key_p = dir.path().join(format!("{name}.key.pem"));
+        std::fs::write(&cert_p, ck.cert.pem()).unwrap();
+        std::fs::write(&key_p, ck.key_pair.serialize_pem()).unwrap();
+        (cert_p, key_p, ck.cert.der().to_vec())
+    };
+
+    let (def_c, def_k, def_der) = write_cert("default", "other.local");
+    let (api_c, api_k, api_der) = write_cert("api", "api.example.com");
+    let (wild_c, wild_k, wild_der) = write_cert("wild", "*.example.com");
+
+    let toml = format!(
+        r#"
+[server]
+listen = []
+
+[tls]
+listen = ["127.0.0.1:0"]
+cert_path = "{}"
+key_path = "{}"
+
+[[tls.certificates]]
+domains = ["api.example.com"]
+cert_path = "{}"
+key_path = "{}"
+
+[[tls.certificates]]
+domains = ["*.example.com"]
+cert_path = "{}"
+key_path = "{}"
+
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#,
+        def_c.display(),
+        def_k.display(),
+        api_c.display(),
+        api_k.display(),
+        wild_c.display(),
+        wild_k.display(),
+    );
+
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    cfg.validate().unwrap();
+    let initial = AppState::from_config(&cfg).unwrap();
+    let pool_gen = initial.pool_generation;
+    let state = Arc::new(ArcSwap::from_pointee(initial));
+    let metrics = Metrics::new();
+    let client = ReloadableClient::new(&cfg.pool, pool_gen);
+    let listener = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024, false).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(serve_tls_listener(
+        listener,
+        ServeParams {
+            state,
+            client,
+            metrics,
+            header_read_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(5),
+            conn_limiter: None,
+        },
+        rx,
+    ));
+
+    // Exact match -> api cert
+    let conn_api = build_tls_connector(&api_der, &[b"http/1.1"]);
+    let tls_api = conn_api
+        .connect(
+            ServerName::try_from("api.example.com").unwrap(),
+            TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tls_api.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        api_der.as_slice()
+    );
+    drop(tls_api);
+
+    // Wildcard match -> *.example.com cert
+    let conn_wild = build_tls_connector(&wild_der, &[b"http/1.1"]);
+    let tls_wild = conn_wild
+        .connect(
+            ServerName::try_from("blog.example.com").unwrap(),
+            TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tls_wild.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        wild_der.as_slice()
+    );
+    drop(tls_wild);
+
+    // Unmatched SNI -> default fallback cert
+    let conn_def = build_tls_connector(&def_der, &[b"http/1.1"]);
+    let tls_def = conn_def
+        .connect(
+            ServerName::try_from("other.local").unwrap(),
+            TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tls_def.get_ref().1.peer_certificates().unwrap()[0].as_ref(),
+        def_der.as_slice()
+    );
+    drop(tls_def);
+
+    let _ = tx.send(true);
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn rate_limiting_enforces_429_with_retry_after_globally_and_per_route() {
+    let up = spawn_echo_upstream("rl-up").await;
+    let proxy = TestProxy::start(&format!(
+        r#"
+[server]
+listen = ["127.0.0.1:0"]
+[server.rate_limit]
+requests_per_second = 1.0
+burst = 4
+
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+
+[[routes]]
+path_prefix = "/strict"
+upstream = "main"
+[routes.rate_limit]
+requests_per_second = 1.0
+burst = 2
+
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#
+    ))
+    .await;
+
+    // Per-route burst=2 on /strict: 2 allowed, 3rd returns 429 + Retry-After
+    for _ in 0..2 {
+        let req = Request::builder()
+            .uri("/strict/data")
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(send_http(proxy.addr, req).await.0, StatusCode::OK);
+    }
+    let req = Request::builder()
+        .uri("/strict/data")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, _) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get(header::RETRY_AFTER).is_some());
+
+    // Global burst=4 already consumed 3 tokens (2 allowed on /strict + 1 that passed global before hitting route limiter)
+    // Next request on /open succeeds (4th global token), then 5th hits global 429.
+    let req = Request::builder()
+        .uri("/open")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(send_http(proxy.addr, req).await.0, StatusCode::OK);
+
+    let req = Request::builder()
+        .uri("/open")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, _) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.get(header::RETRY_AFTER).is_some());
+    assert_eq!(proxy.metrics.rate_limited_total(), 2);
+
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_streaming_compression_zstd_brotli_gzip_and_skips_binary() {
+    use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZstdDecoder};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let json_payload =
+        Bytes::from("{\"message\":\"hello dprx streaming compression!\"}\n".repeat(256));
+    let json_clone = json_payload.clone();
+    let png_payload = Bytes::from(vec![0x89u8; 4096]);
+    let png_clone = png_payload.clone();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let j = json_clone.clone();
+            let p = png_clone.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let j = j.clone();
+                    let p = p.clone();
+                    async move {
+                        let resp = match req.uri().path() {
+                            "/json" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::ETAG, "\"v1\"")
+                                .body(Full::new(j))
+                                .unwrap(),
+                            "/png" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "image/png")
+                                .body(Full::new(p))
+                                .unwrap(),
+                            _ => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/plain")
+                                .body(Full::new(Bytes::from_static(b"tiny")))
+                                .unwrap(),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let proxy = TestProxy::start(&format!(
+        r#"
+[server]
+listen = ["127.0.0.1:0"]
+
+[compression]
+enabled = true
+min_size_bytes = 512
+gzip = true
+brotli = true
+zstd = true
+
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up_addr}" }}]
+
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#
+    ))
+    .await;
+
+    // 1. zstd preferred on equal weights
+    let req = Request::builder()
+        .uri("/json")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT_ENCODING, "gzip, br, zstd")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CONTENT_ENCODING).unwrap(), "zstd");
+    assert_eq!(headers.get(header::VARY).unwrap(), "Accept-Encoding");
+    assert_eq!(headers.get(header::ETAG).unwrap(), "W/\"v1\"");
+    assert!(body.len() < json_payload.len());
+    let mut dec = ZstdDecoder::new(std::io::Cursor::new(body));
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, json_payload.as_ref());
+
+    // 2. brotli
+    let req = Request::builder()
+        .uri("/json")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT_ENCODING, "br")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CONTENT_ENCODING).unwrap(), "br");
+    let mut dec = BrotliDecoder::new(std::io::Cursor::new(body));
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, json_payload.as_ref());
+
+    // 3. gzip
+    let req = Request::builder()
+        .uri("/json")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get(header::CONTENT_ENCODING).unwrap(), "gzip");
+    let mut dec = GzipDecoder::new(std::io::Cursor::new(body));
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, json_payload.as_ref());
+
+    // 4. Binary image/png is NOT compressed
+    let req = Request::builder()
+        .uri("/png")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT_ENCODING, "zstd, br, gzip")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(body, png_payload);
+
+    // 5. Tiny text response below min_size_bytes is NOT compressed
+    let req = Request::builder()
+        .uri("/tiny")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT_ENCODING, "zstd")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, body) = send_http(proxy.addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(body.as_ref(), b"tiny");
+
+    assert_eq!(proxy.metrics.compressed_responses_total(), 3);
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn acme_http01_end_to_end_issues_and_serves_live_tls_cert() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use std::sync::Mutex;
+
+    let up = spawn_echo_upstream("acme-up").await;
+    let cache_dir = TempDir::new().unwrap();
+
+    // Pre-bind dprx HTTP and HTTPS listeners so the mock ACME server knows dprx's HTTP port.
+    let http_listener = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024, false).unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let https_listener = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), 1024, false).unwrap();
+    let https_addr = https_listener.local_addr().unwrap();
+
+    // Generate an ephemeral CA for our mock ACME server to sign the requested domain cert.
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_der = ca_cert.der().to_vec();
+    let ca_cert = Arc::new(ca_cert);
+    let ca_key = Arc::new(ca_key);
+
+    // Spawn mock RFC 8555 ACME server that performs a real HTTP-01 callback to `http_addr`.
+    let acme_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let acme_addr = acme_listener.local_addr().unwrap();
+    let authz_valid = Arc::new(AtomicUsize::new(0));
+    let issued_cert_pem: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let ca_cert_srv = Arc::clone(&ca_cert);
+    let ca_key_srv = Arc::clone(&ca_key);
+    let authz_valid_srv = Arc::clone(&authz_valid);
+    let issued_srv = Arc::clone(&issued_cert_pem);
+    let acme_task = tokio::spawn(async move {
+        let base = format!("http://{acme_addr}");
+        let token = "acme-test-token-42";
+        while let Ok((stream, _)) = acme_listener.accept().await {
+            let base = base.clone();
+            let ca_cert = Arc::clone(&ca_cert_srv);
+            let ca_key = Arc::clone(&ca_key_srv);
+            let authz_valid = Arc::clone(&authz_valid_srv);
+            let issued = Arc::clone(&issued_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let base = base.clone();
+                    let ca_cert = Arc::clone(&ca_cert);
+                    let ca_key = Arc::clone(&ca_key);
+                    let authz_valid = Arc::clone(&authz_valid);
+                    let issued = Arc::clone(&issued);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let resp = match path.as_str() {
+                            "/directory" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(format!(
+                                    r#"{{"newNonce":"{base}/new-nonce","newAccount":"{base}/new-account","newOrder":"{base}/new-order"}}"#
+                                ))))
+                                .unwrap(),
+                            "/new-nonce" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header("replay-nonce", "nonce-1")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                            "/new-account" => Response::builder()
+                                .status(StatusCode::CREATED)
+                                .header("replay-nonce", "nonce-2")
+                                .header(header::LOCATION, format!("{base}/acct/1"))
+                                .body(Full::new(Bytes::from_static(b"{\"status\":\"valid\"}")))
+                                .unwrap(),
+                            "/new-order" => Response::builder()
+                                .status(StatusCode::CREATED)
+                                .header("replay-nonce", "nonce-3")
+                                .header(header::LOCATION, format!("{base}/order/1"))
+                                .body(Full::new(Bytes::from(format!(
+                                    r#"{{"status":"pending","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1"}}"#
+                                ))))
+                                .unwrap(),
+                            "/authz/1" => {
+                                let st = if authz_valid.load(Ordering::SeqCst) == 1 {
+                                    "valid"
+                                } else {
+                                    "pending"
+                                };
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("replay-nonce", "nonce-4")
+                                    .body(Full::new(Bytes::from(format!(
+                                        r#"{{"status":"{st}","challenges":[{{"type":"http-01","url":"{base}/chall/1","token":"{token}","status":"{st}"}}]}}"#
+                                    ))))
+                                    .unwrap()
+                            }
+                            "/chall/1" => {
+                                // Real HTTP-01 callback into dprx's HTTP listener!
+                                let check_req = Request::builder()
+                                    .uri(format!("/.well-known/acme-challenge/{token}"))
+                                    .header(header::HOST, "acme.test")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap();
+                                let (ch_status, _, ch_body) = send_http(http_addr, check_req).await;
+                                let text = String::from_utf8(ch_body.to_vec()).unwrap();
+                                if ch_status == StatusCode::OK
+                                    && text.starts_with(&format!("{token}."))
+                                {
+                                    authz_valid.store(1, Ordering::SeqCst);
+                                }
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("replay-nonce", "nonce-5")
+                                    .body(Full::new(Bytes::from_static(b"{\"status\":\"valid\"}")))
+                                    .unwrap()
+                            }
+                            "/finalize/1" => {
+                                let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                                let payload_b64 = jws["payload"].as_str().unwrap();
+                                let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).unwrap();
+                                let payload: serde_json::Value =
+                                    serde_json::from_slice(&payload_bytes).unwrap();
+                                let csr_der =
+                                    URL_SAFE_NO_PAD.decode(payload["csr"].as_str().unwrap()).unwrap();
+                                let csr_der_ty =
+                                    tokio_rustls::rustls::pki_types::CertificateSigningRequestDer::from(
+                                        csr_der,
+                                    );
+                                let csr_params =
+                                    rcgen::CertificateSigningRequestParams::from_der(&csr_der_ty)
+                                        .unwrap();
+                                let signed = csr_params.signed_by(&ca_cert, &ca_key).unwrap();
+                                let chain = format!("{}\n{}", signed.pem(), ca_cert.pem());
+                                *issued.lock().unwrap() = Some(chain);
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("replay-nonce", "nonce-6")
+                                    .body(Full::new(Bytes::from(format!(
+                                        r#"{{"status":"valid","authorizations":["{base}/authz/1"],"finalize":"{base}/finalize/1","certificate":"{base}/cert/1"}}"#
+                                    ))))
+                                    .unwrap()
+                            }
+                            "/cert/1" => {
+                                let pem = issued.lock().unwrap().clone().unwrap_or_default();
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("replay-nonce", "nonce-7")
+                                    .header(header::CONTENT_TYPE, "application/pem-certificate-chain")
+                                    .body(Full::new(Bytes::from(pem)))
+                                    .unwrap()
+                            }
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // Configure dprx with HTTP listener (for ACME HTTP-01 + 308 HTTPS redirect) and ACME-only TLS.
+    let toml = format!(
+        r#"
+[server]
+listen = ["{http_addr}"]
+redirect_http_to_https = true
+https_redirect_port = {}
+
+[tls]
+listen = ["{https_addr}"]
+alpn_protocols = ["http/1.1"]
+
+[tls.acme]
+domains = ["acme.test"]
+email = "ops@acme.test"
+directory_url = "http://{acme_addr}/directory"
+cache_dir = "{}"
+renew_before_days = 30
+check_interval_secs = 3600
+
+[[upstreams]]
+name = "main"
+targets = [{{ address = "{up}" }}]
+
+[[routes]]
+path_prefix = "/"
+upstream = "main"
+"#,
+        https_addr.port(),
+        cache_dir.path().display()
+    );
+
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    cfg.validate().unwrap();
+    let metrics = Metrics::new();
+    let initial = AppState::from_config_with_metrics(&cfg, Arc::clone(&metrics)).unwrap();
+    let pool_gen = initial.pool_generation;
+    let state = Arc::new(ArcSwap::from_pointee(initial));
+    let client = ReloadableClient::new(&cfg.pool, pool_gen);
+    let (tx, rx) = watch::channel(false);
+
+    let http_task = tokio::spawn(serve_listener(
+        http_listener,
+        ServeParams {
+            state: Arc::clone(&state),
+            client: Arc::clone(&client),
+            metrics: Arc::clone(&metrics),
+            header_read_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(5),
+            conn_limiter: None,
+        },
+        rx.clone(),
+    ));
+    let https_task = tokio::spawn(serve_tls_listener(
+        https_listener,
+        ServeParams {
+            state: Arc::clone(&state),
+            client,
+            metrics: Arc::clone(&metrics),
+            header_read_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(5),
+            conn_limiter: None,
+        },
+        rx,
+    ));
+
+    // Wait for background ACME manager to complete HTTP-01 and install the live certificate.
+    for _ in 0..40 {
+        if metrics.acme_cert_renewals_total() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        metrics.acme_cert_renewals_total(),
+        1,
+        "ACME manager should have issued and installed the certificate"
+    );
+    assert!(cache_dir.path().join("acme.test.crt.pem").exists());
+    assert!(cache_dir.path().join("acme.test.key.pem").exists());
+
+    // 1. Plain HTTP normal request receives 308 Permanent Redirect to HTTPS
+    let http_req = Request::builder()
+        .uri("/hello?x=1")
+        .header(header::HOST, "acme.test")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, headers, _) = send_http(http_addr, http_req).await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        &format!("https://acme.test:{}/hello?x=1", https_addr.port())
+    );
+
+    // 2. HTTPS handshake with CA-verified ACME-issued cert succeeds and proxies to upstream!
+    let tls_connector = build_tls_connector(&ca_der, &[b"http/1.1"]);
+    let tcp = TcpStream::connect(https_addr).await.unwrap();
+    let tls = tls_connector
+        .connect(ServerName::try_from("acme.test").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = sender
+        .send_request(
+            Request::builder()
+                .uri("/hello")
+                .header(header::HOST, "acme.test")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"acme-up:/hello");
+
+    let _ = tx.send(true);
+    let _ = http_task.await;
+    let _ = https_task.await;
+    acme_task.abort();
+}
+
+#[tokio::test]
+async fn per_upstream_prometheus_metrics_and_preservation_across_reload() {
+    let alpha = spawn_echo_upstream("alpha").await;
+    let beta = spawn_echo_upstream("beta").await;
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let toml = format!(
+        r#"
+[server]
+listen = ["127.0.0.1:0"]
+[pool]
+max_retries = 0
+
+[[upstreams]]
+name = "alpha"
+targets = [{{ address = "{alpha}" }}]
+
+[[upstreams]]
+name = "beta"
+targets = [{{ address = "{beta}" }}]
+
+[[upstreams]]
+name = "dead"
+targets = [{{ address = "{dead_addr}" }}]
+
+[[routes]]
+path_prefix = "/alpha"
+upstream = "alpha"
+
+[[routes]]
+path_prefix = "/beta"
+upstream = "beta"
+
+[[routes]]
+path_prefix = "/dead"
+upstream = "dead"
+"#
+    );
+
+    let proxy = TestProxy::start(&toml).await;
+    let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    let (m_tx, m_rx) = watch::channel(false);
+    let m_task = tokio::spawn(serve_metrics_listener(
+        metrics_listener,
+        Arc::clone(&proxy.metrics),
+        Some(Arc::clone(&proxy.state)),
+        m_rx,
+    ));
+
+    for _ in 0..3 {
+        let req = Request::builder()
+            .uri("/alpha/test")
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(send_http(proxy.addr, req).await.0, StatusCode::OK);
+    }
+    for _ in 0..2 {
+        let req = Request::builder()
+            .uri("/beta/test")
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(send_http(proxy.addr, req).await.0, StatusCode::OK);
+    }
+    let req = Request::builder()
+        .uri("/dead/fail")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(send_http(proxy.addr, req).await.0, StatusCode::BAD_GATEWAY);
+
+    let scrape = |addr: SocketAddr| async move {
+        let req = Request::builder()
+            .uri("/metrics")
+            .header(header::HOST, "localhost")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, body) = send_http(addr, req).await;
+        assert_eq!(status, StatusCode::OK);
+        String::from_utf8(body.to_vec()).unwrap()
+    };
+
+    let text1 = scrape(metrics_addr).await;
+    assert!(text1.contains("dprx_upstream_requests_total{upstream=\"alpha\"} 3"));
+    assert!(text1.contains("dprx_upstream_responses_total{upstream=\"alpha\",class=\"2xx\"} 3"));
+    assert!(text1.contains("dprx_upstream_requests_total{upstream=\"beta\"} 2"));
+    assert!(text1.contains("dprx_upstream_pool_errors_total{upstream=\"dead\"} 1"));
+    assert!(text1.contains("dprx_upstream_healthy_backends{upstream=\"alpha\"} 1"));
+    assert!(text1.contains("dprx_upstream_total_backends{upstream=\"alpha\"} 1"));
+
+    // Hot reload AppState: counters for `alpha` must be preserved monotonically!
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    let prev = proxy.state.load();
+    let next = AppState::from_config_with_prev(&cfg, Some(&prev), None).unwrap();
+    proxy.state.store(Arc::new(next));
+
+    let req = Request::builder()
+        .uri("/alpha/after-reload")
+        .header(header::HOST, "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(send_http(proxy.addr, req).await.0, StatusCode::OK);
+
+    let text2 = scrape(metrics_addr).await;
+    assert!(text2.contains("dprx_upstream_requests_total{upstream=\"alpha\"} 4"));
+    assert!(text2.contains("dprx_upstream_responses_total{upstream=\"alpha\",class=\"2xx\"} 4"));
+
+    let _ = m_tx.send(true);
+    let _ = m_task.await;
     proxy.shutdown().await;
 }

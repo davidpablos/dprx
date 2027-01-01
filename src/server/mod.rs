@@ -1,6 +1,7 @@
 //! TCP listener setup (`socket2`), admission control (`max_connections`),
 //! plain HTTP/1.1 accept loop, and TLS + HTTP/2 (`ALPN`) accept loop.
 
+pub mod acme;
 pub mod runtime;
 pub mod shutdown;
 pub mod tls;

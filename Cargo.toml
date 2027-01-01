@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "dprx"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "High-performance HTTP/1.1 & HTTP/2 TLS reverse proxy in Rust built on Tokio, Hyper 1.x, and rustls"
 license = "MIT"
@@ -17,29 +17,38 @@ mimalloc = ["dep:mimalloc"]
 [dependencies]
 anyhow = "1"
 arc-swap = "1"
+async-compression = { version = "0.4", features = ["tokio", "gzip", "brotli", "zstd"] }
+aws-lc-rs = "1"
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 core_affinity = "0.8"
+futures-core = "0.3"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 matchit = "0.8"
 mimalloc = { version = "0.1", optional = true }
+pem = "3"
+rcgen = { version = "0.13", features = ["x509-parser"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "rt", "net", "signal", "time", "sync", "macros", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webpki-roots = "0.26"
+x509-parser = "0.16"
 
 [dev-dependencies]
 http-body-util = "0.1"
 hyper = { version = "1", features = ["full"] }
-rcgen = "0.13"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 

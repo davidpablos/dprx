@@ -23,16 +23,33 @@ See the full annotated example in [`dprx.example.toml`](../../dprx.example.toml)
 | `max_connections` | `Option<usize>` | `None` | Optional global cap on concurrent client connections (`Semaphore`). Excess connections are dropped immediately. |
 | `max_body_size` | `Option<u64>` | `None` | Optional maximum request body size in bytes (`413 Payload Too Large` on `Content-Length` and streaming chunked bodies). |
 | `request_id` | `bool` | `false` | Preserves incoming `X-Request-Id` or generates a 128-bit hex ID, forwards it upstream, and echoes it on the response. |
+| `redirect_http_to_https` | `bool` | `false` | Redirects plain HTTP requests to `https://` with `308 Permanent Redirect` (always exempts `/.well-known/acme-challenge/*`). |
+| `https_redirect_port` | `Option<u16>` | `None` | Optional non-443 port appended to HTTPS redirect URLs (omit for default port 443). |
+| `rate_limit` | `Option<table>` | `None` | Optional global GCRA per-IP rate limiter (`requests_per_second`, `burst`, `max_tracked_ips`, `trust_forwarded_for`). |
+
+## `[compression]` *(optional)*
+
+Disabled by default so plain HTTP benchmarks pay zero compression overhead.
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `false` | Enables dynamic streaming compression (`Accept-Encoding` negotiation). |
+| `min_size_bytes` | `u64` | `1024` | Skips responses whose known `Content-Length` is below this threshold. |
+| `gzip` | `bool` | `true` | Enables `gzip` streaming encoder. |
+| `brotli` | `bool` | `true` | Enables `br` (Brotli) streaming encoder. |
+| `zstd` | `bool` | `true` | Enables `zstd` streaming encoder (preferred on equal client quality weights). |
 
 ## `[tls]` *(optional)*
 
-Omit `[tls]` entirely to run plain HTTP/1.1 with zero TLS overhead.
+Omit `[tls]` entirely to run plain HTTP/1.1 with zero TLS overhead. At least one certificate source (`cert_path`/`key_path`, `[[tls.certificates]]`, or `[tls.acme]`) must be configured.
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `listen` | `Vec<SocketAddr>` | *(required if `[tls]` set)* | HTTPS listen addresses (e.g. `["0.0.0.0:8443"]`). |
-| `cert_path` | `PathBuf` | *(required if `[tls]` set)* | Path to PEM certificate chain (leaf + intermediates). Reloaded atomically on `SIGHUP`. |
-| `key_path` | `PathBuf` | *(required if `[tls]` set)* | Path to PEM private key (PKCS#8, RSA, or EC). Reloaded atomically on `SIGHUP`. |
+| `cert_path` | `Option<PathBuf>` | `None` | Optional default fallback PEM certificate chain. Reloaded atomically on `SIGHUP`. |
+| `key_path` | `Option<PathBuf>` | `None` | Optional default fallback PEM private key (PKCS#8, RSA, or EC). |
+| `certificates` | `Vec<table>` | `[]` | Optional `[[tls.certificates]]` SNI entries: `{ domains = ["api.example.com", "*.example.com"], cert_path, key_path }`. |
+| `acme` | `Option<table>` | `None` | Optional `[tls.acme]` automatic Let's Encrypt HTTP-01 manager: `domains`, `email`, `directory_url`, `cache_dir`, `renew_before_days`, `check_interval_secs`. |
 | `alpn_protocols` | `Vec<string>` | `["h2", "http/1.1"]` | Advertised ALPN protocols in preference order. |
 
 ## `[pool]`
@@ -68,6 +85,7 @@ All `[pool]` parameters are hot-reloaded on `SIGHUP` via `ReloadableClient`.
 | `upstream` | `string` | *(required)* | Target upstream name. |
 | `strip_prefix` | `bool` | `false` | Strips `path_prefix` from the URI before forwarding upstream. |
 | `preserve_host` | `bool` | `false` | Keeps the client's original `Host` header instead of rewriting it to the backend address. |
+| `rate_limit` | `Option<table>` | `None` | Optional per-route GCRA per-IP rate limiter (`requests_per_second`, `burst`, `max_tracked_ips`, `trust_forwarded_for`). |
 
 ## Hot Reload (`SIGHUP`)
 

@@ -18,7 +18,7 @@ cargo test --test integration least_connections_routes_around_slow_backend -- --
 cargo doc --no-deps --open
 ```
 
-## Unit Tests Map (20 tests)
+## Unit Tests Map (28 tests)
 
 | Module | Test | What It Guarantees |
 | :--- | :--- | :--- |
@@ -42,8 +42,16 @@ cargo doc --no-deps --open
 | `proxy::headers` | `preserves_upgrade_headers_when_upgrading` | Keeps `Connection: Upgrade` and `Upgrade` when an upgrade is active. |
 | `proxy::headers` | `appends_forwarded_and_x_forwarded_for_with_https_proto` | Appends client IP to `X-Forwarded-For`, emits `Forwarded` (RFC 7239) with `proto=https`, and adds `Via: 1.1 dprx`. |
 | `proxy::headers` | `request_id_preserves_existing_or_generates_hex` | Generates 32-char hex `X-Request-Id` when absent and preserves existing values. |
+| `proxy::rate_limit` | `gcra_allows_burst_denies_excess_and_recovers` | Verifies exact GCRA burst allowance, `429` `Retry-After`, refill recovery, and per-IP isolation. |
+| `proxy::rate_limit` | `extracts_forwarded_ip_only_when_trusted` | Uses socket IP by default and honors `X-Forwarded-For` only when `trust_forwarded_for = true`. |
+| `proxy::compress` | `negotiates_encoding_with_quality_weights` | Verifies RFC 9110 `Accept-Encoding` quality parsing (`zstd` > `br` > `gzip` tie-breaking, `q=0` exclusion). |
+| `proxy::compress` | `filters_mime_size_and_existing_encoding` | Skips `HEAD`, tiny responses, already-encoded bodies, and non-compressible MIME types like `image/png`. |
+| `proxy::compress` | `weakens_strong_etag_and_sets_vary` | Sets `Content-Encoding`, strips `Content-Length`, weakens strong `ETag` (`W/"..."`), and merges `Vary: Accept-Encoding`. |
+| `server::tls` | `sni_resolver_matches_exact_wildcard_and_default` | Verifies exact-over-wildcard SNI precedence, single-label `*.example.com`, and fallback default cert. |
+| `server::acme` | `extracts_x509_not_after_and_detects_renewal` | Parses leaf X.509 `notAfter` timestamp and evaluates renewal window against cached PEM files. |
+| `server::acme` | `challenge_store_inserts_reads_and_removes` | Verifies concurrent HTTP-01 token lifecycle in `AcmeChallengeStore`. |
 
-## End-to-End Integration Tests (`tests/integration.rs`, 20 tests)
+## End-to-End Integration Tests (`tests/integration.rs`, 25 tests)
 
 1. **`forwards_get_and_large_streaming_post`:** verifies regular `GET` and a **4 MB** `POST` payload byte-for-byte.
 2. **`reuses_keep_alive_connection`:** sends 5 sequential requests over a single TCP socket confirming real keep-alive reuse.
@@ -65,6 +73,11 @@ cargo doc --no-deps --open
 18. **`request_id_preserves_and_generates_header`:** confirms 32-char hex `X-Request-Id` generation/echo and verbatim preservation of client-supplied IDs.
 19. **`idempotent_failover_retry_masks_dead_backend`:** verifies transparent retry onto a healthy peer when a dead backend is still in rotation (`200 OK` + `retries_total` incremented).
 20. **`metrics_exposes_latency_histogram_when_enabled`:** confirms `dprx_request_duration_seconds_bucket` and `_count` populate accurately when latency sampling is active.
+21. **`sni_multi_certificate_resolves_exact_wildcard_and_default`:** configures 3 distinct certs (`default`, `api.example.com`, `*.example.com`) and verifies TLS handshakes receive the exact matching certificate per SNI hostname.
+22. **`rate_limiting_enforces_429_with_retry_after_globally_and_per_route`:** verifies per-route and global GCRA bursts return `429 Too Many Requests` with `Retry-After` and increment `dprx_rate_limited_total`.
+23. **`dynamic_streaming_compression_zstd_brotli_gzip_and_skips_binary`:** validates `zstd`, `br`, and `gzip` negotiation with byte-for-byte decompression, ETag weakening, `Vary: Accept-Encoding`, and skipping of `image/png` and tiny bodies.
+24. **`acme_http01_end_to_end_issues_and_serves_live_tls_cert`:** spins up a mock RFC 8555 ACME v2 CA that performs a real HTTP-01 loopback check against `dprx`, signs a CSR, verifies disk caching, `308` HTTP→HTTPS redirect, and live CA-verified HTTPS proxying.
+25. **`per_upstream_prometheus_metrics_and_preservation_across_reload`:** scrapes `/metrics` for labeled per-upstream counters and backend health gauges, performs an `ArcSwap` hot reload, and confirms counters remain strictly monotonic.
 
 ## Writing a New Integration Test
 

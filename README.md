@@ -4,8 +4,9 @@ High-performance HTTP/1.1 & HTTP/2 TLS reverse proxy written in Rust (`#![forbid
 
 ## Key Features
 
-- **TLS termination & HTTP/2 (opt-in `[tls]`):** powered by `tokio-rustls` + `aws-lc-rs` (TLS 1.3 with post-quantum key exchange + TLS 1.2), automatic ALPN negotiation (`h2` and `http/1.1`), and zero-downtime PEM certificate rotation on `SIGHUP`. Omitting `[tls]` runs pure HTTP/1.1 with zero TLS overhead.
-- **Zero-copy streaming pipeline:** forwards requests and responses as streams (`hyper::body::Incoming`) with real backpressure, streaming `max_body_size` enforcement (`413 Payload Too Large`), and `O(1)` memory per request (`Either<TrackedIncoming, Full<Bytes>>`, no `BoxBody` allocation on the hot path).
+- **TLS termination, SNI multi-cert, HTTP/2, & automatic ACME (opt-in `[tls]`):** powered by `tokio-rustls` + `aws-lc-rs` (TLS 1.3 with post-quantum key exchange + TLS 1.2), automatic ALPN negotiation (`h2` and `http/1.1`), lock-free SNI certificate resolution (exact domains, single-label wildcards `*.example.com`, and fallback), pure-Rust **RFC 8555 ACME (Let's Encrypt) HTTP-01** auto-issuance & renewal with disk caching, optional `308` HTTP→HTTPS redirect, and zero-downtime `SIGHUP` certificate rotation. Omitting `[tls]` runs pure HTTP/1.1 with zero TLS overhead.
+- **Zero-copy streaming pipeline & dynamic compression:** forwards requests and responses as streams (`hyper::body::Incoming`) with real backpressure, streaming `max_body_size` enforcement (`413 Payload Too Large`), optional dynamic streaming compression (**`zstd` / `br` / `gzip`** with `Accept-Encoding` negotiation, `Vary: Accept-Encoding`, MIME/size filters, and RFC 9110 ETag weakening), and `O(1)` memory per request (`ProxyBody::Stream` avoids boxing on uncompressed traffic).
+- **Per-IP rate limiting (GCRA):** optional global (`[server.rate_limit]`) and per-route (`[routes.rate_limit]`) Generic Cell Rate Algorithm rate limiter partitioned across 64 shards with bounded memory (`max_tracked_ips`), returning `429 Too Many Requests` + `Retry-After`.
 - **Dual execution model:**
   - `multi-thread` (Tokio work-stealing runtime with a shared upstream connection pool).
   - `thread-per-core` (one `current_thread` runtime per worker thread, `SO_REUSEPORT`, automatic CPU core pinning via `core_affinity`, and a thread-local upstream pool).
@@ -21,21 +22,21 @@ High-performance HTTP/1.1 & HTTP/2 TLS reverse proxy written in Rust (`#![forbid
   - Admission control via `server.max_connections` (`tokio::sync::Semaphore`) and streaming `server.max_body_size`.
   - Graceful shutdown on `SIGTERM`/`SIGINT` with a configurable drain timeout.
   - Lock-free atomic hot reload on `SIGHUP` (`ArcSwap`) covering routes, upstreams, TLS certificates, and `[pool]` settings (`ReloadableClient`).
-  - Optional Prometheus `/metrics` (counters + cache-line-sharded request latency histogram) and `/healthz` endpoint.
+  - Optional Prometheus `/metrics` (global counters, **per-upstream labeled counters & healthy backend gauges** preserved across `SIGHUP`, and cache-line-sharded request latency histogram) and `/healthz` endpoint.
   - `mimalloc` global allocator enabled by default (disable with `--no-default-features` to compare against the system allocator).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    C["HTTP/1.1 & HTTP/2 Clients"] --> L["TCP / TLS Listeners (SO_REUSEPORT, Semaphore, rustls ALPN)"]
+    C["HTTP/1.1 & HTTP/2 Clients"] --> L["TCP / TLS Listeners (SO_REUSEPORT, Semaphore, SNI + ACME + ALPN)"]
     L --> T["Tokio (multi-thread / thread-per-core + core pinning)"]
-    T --> H["Hyper 1.x Streaming + LimitedIncoming (413)"]
+    T --> H["Hyper 1.x Streaming + GCRA Rate Limit (429) + Body Limit (413)"]
     H --> R["Router (Host/:authority + matchit)"]
     R --> B["Balancer (RR / Smooth WRR / Least-Conn RAII + Retries)"]
-    B --> P["ReloadableClient (Hyper Keep-Alive Pool)"]
+    B --> P["ReloadableClient (Hyper Keep-Alive Pool) + Compression (zstd/br/gzip)"]
     P --> U["Upstreams"]
-    CFG["dprx.toml + TLS Certs + SIGHUP"] -. "ArcSwap (lock-free)" .-> R
+    CFG["dprx.toml + TLS Certs + ACME + SIGHUP"] -. "ArcSwap (lock-free)" .-> R
     HC["Active Health Checks"] -. "AtomicBool" .-> B
 ```
 
@@ -111,6 +112,7 @@ LOADGEN=dprx-loadgen ./benches/run_bench.sh
   - [ADR 0006: Fair Nginx Benchmark Methodology](docs/adr/0006-fair-nginx-benchmark-methodology.md)
   - [ADR 0007: Hot-Path Optimizations (Zero-Alloc and Cache-Line Alignment)](docs/adr/0007-hot-path-zero-alloc-and-cache-line-optimization.md)
   - [ADR 0008: TLS Termination, HTTP/2 ALPN, and Production Hardening](docs/adr/0008-tls-http2-and-production-hardening.md)
+  - [ADR 0009: SNI Multi-Certificate, ACME HTTP-01, GCRA Rate Limiting, Streaming Compression, and Per-Upstream Metrics](docs/adr/0009-sni-acme-rate-limiting-compression-and-upstream-metrics.md)
 
 ## License
 

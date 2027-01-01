@@ -12,12 +12,17 @@ use anyhow::{Context, Result};
 use matchit::Router as MatchitRouter;
 
 use crate::balancer::LoadBalancer;
+use crate::config::reload::UpstreamEntry;
 use crate::config::{RouteConfig, normalize_prefix};
+use crate::metrics::UpstreamMetrics;
+use crate::proxy::rate_limit::IpRateLimiter;
 
 /// Pre-compiled route target stored inside `matchit` nodes.
 #[derive(Clone)]
 pub struct CompiledRoute {
     pub upstream: Arc<dyn LoadBalancer>,
+    pub upstream_metrics: Arc<UpstreamMetrics>,
+    pub rate_limiter: Option<Arc<IpRateLimiter>>,
     pub prefix: String,
     pub strip_prefix: bool,
     pub preserve_host: bool,
@@ -32,20 +37,22 @@ pub struct Router {
 impl Router {
     pub fn from_config(
         routes: &[RouteConfig],
-        balancers: &HashMap<String, Arc<dyn LoadBalancer>>,
+        upstreams: &HashMap<String, UpstreamEntry>,
     ) -> Result<Self> {
         let mut host_routers: HashMap<String, MatchitRouter<CompiledRoute>> = HashMap::new();
         let mut default_router = MatchitRouter::new();
 
         for route in routes {
-            let upstream = balancers
+            let entry = upstreams
                 .get(&route.upstream)
-                .cloned()
                 .with_context(|| format!("unknown upstream '{}'", route.upstream))?;
 
             let prefix = normalize_prefix(&route.path_prefix);
+            let rate_limiter = route.rate_limit.as_ref().map(IpRateLimiter::from_config);
             let compiled = CompiledRoute {
-                upstream,
+                upstream: Arc::clone(&entry.balancer),
+                upstream_metrics: Arc::clone(&entry.metrics),
+                rate_limiter,
                 prefix: prefix.clone(),
                 strip_prefix: route.strip_prefix,
                 preserve_host: route.preserve_host,
@@ -137,7 +144,7 @@ mod tests {
     use crate::balancer::build_balancer;
     use crate::config::{Algorithm, TargetConfig, UpstreamConfig};
 
-    fn test_balancers() -> HashMap<String, Arc<dyn LoadBalancer>> {
+    fn test_upstreams() -> HashMap<String, UpstreamEntry> {
         let make = |name: &str, addr: &str| {
             let cfg = UpstreamConfig {
                 name: name.into(),
@@ -150,7 +157,10 @@ mod tests {
                 passive_max_fails: 3,
                 passive_fail_timeout_secs: 10,
             };
-            build_balancer(&cfg).expect("lb")
+            UpstreamEntry {
+                balancer: build_balancer(&cfg).expect("lb"),
+                metrics: UpstreamMetrics::new(),
+            }
         };
         let mut map = HashMap::new();
         map.insert("api".into(), make("api", "127.0.0.1:9001"));
@@ -160,7 +170,7 @@ mod tests {
 
     #[test]
     fn respects_prefix_boundaries_and_host_routing() {
-        let balancers = test_balancers();
+        let upstreams = test_upstreams();
         let routes = vec![
             RouteConfig {
                 host: Some("api.local".into()),
@@ -168,6 +178,7 @@ mod tests {
                 upstream: "api".into(),
                 strip_prefix: true,
                 preserve_host: false,
+                rate_limit: None,
             },
             RouteConfig {
                 host: None,
@@ -175,6 +186,7 @@ mod tests {
                 upstream: "api".into(),
                 strip_prefix: false,
                 preserve_host: false,
+                rate_limit: None,
             },
             RouteConfig {
                 host: None,
@@ -182,10 +194,11 @@ mod tests {
                 upstream: "web".into(),
                 strip_prefix: false,
                 preserve_host: false,
+                rate_limit: None,
             },
         ];
 
-        let router = Router::from_config(&routes, &balancers).expect("router");
+        let router = Router::from_config(&routes, &upstreams).expect("router");
         assert!(router.has_host_routes());
 
         assert_eq!(

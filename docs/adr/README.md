@@ -14,6 +14,7 @@ This directory documents the key architectural decisions behind **`dprx`**, the 
 | [0006](0006-fair-nginx-benchmark-methodology.md) | Fair Nginx Benchmark Methodology | Accepted | 2026-12-30 |
 | [0007](0007-hot-path-zero-alloc-and-cache-line-optimization.md) | Hot-Path Optimizations (Zero-Alloc and Cache-Line Alignment) | Accepted | 2026-12-30 |
 | [0008](0008-tls-http2-and-production-hardening.md) | TLS Termination, HTTP/2 ALPN, and Production Hardening | Accepted | 2026-12-30 |
+| [0009](0009-sni-acme-rate-limiting-compression-and-upstream-metrics.md) | SNI Multi-Certificate, ACME HTTP-01, GCRA Rate Limiting, Streaming Compression, and Per-Upstream Metrics | Accepted | 2027-01-01 |
 
 ## Format
 

@@ -37,10 +37,10 @@ fn run_multi_thread(cfg: Config, config_path: PathBuf) -> Result<()> {
         .context("failed to build Tokio multi-thread runtime")?;
 
     rt.block_on(async move {
-        let initial_state = AppState::from_config(&cfg)?;
+        let metrics = Metrics::with_latency_histogram(cfg.server.metrics_listen.is_some());
+        let initial_state = AppState::from_config_with_metrics(&cfg, Arc::clone(&metrics))?;
         let pool_gen = initial_state.pool_generation;
         let state: SharedState = Arc::new(ArcSwap::from_pointee(initial_state));
-        let metrics = Metrics::with_latency_histogram(cfg.server.metrics_listen.is_some());
         let client = ReloadableClient::new(&cfg.pool, pool_gen);
         let conn_limiter = cfg
             .server
@@ -56,10 +56,14 @@ fn run_multi_thread(cfg: Config, config_path: PathBuf) -> Result<()> {
             shutdown_rx.clone(),
         );
 
-        let metrics_handle = cfg
-            .server
-            .metrics_listen
-            .map(|addr| spawn_metrics_server(addr, Arc::clone(&metrics), shutdown_rx.clone()));
+        let metrics_handle = cfg.server.metrics_listen.map(|addr| {
+            spawn_metrics_server(
+                addr,
+                Arc::clone(&metrics),
+                Some(Arc::clone(&state)),
+                shutdown_rx.clone(),
+            )
+        });
 
         let mut server_handles = Vec::with_capacity(cfg.total_listeners());
         for addr in &cfg.server.listen {
@@ -148,7 +152,7 @@ fn run_thread_per_core(cfg: Config, config_path: PathBuf) -> Result<()> {
         .context("failed to build coordinator runtime")?;
 
     let (state, initial_pool_gen): (SharedState, u64) = coord_rt.block_on(async {
-        let initial_state = AppState::from_config(&cfg)?;
+        let initial_state = AppState::from_config_with_metrics(&cfg, Arc::clone(&metrics))?;
         let pool_gen = initial_state.pool_generation;
         Ok::<_, anyhow::Error>((Arc::new(ArcSwap::from_pointee(initial_state)), pool_gen))
     })?;
@@ -268,10 +272,14 @@ fn run_thread_per_core(cfg: Config, config_path: PathBuf) -> Result<()> {
             Arc::clone(&metrics),
             shutdown_rx.clone(),
         );
-        let metrics_handle = cfg
-            .server
-            .metrics_listen
-            .map(|addr| spawn_metrics_server(addr, Arc::clone(&metrics), shutdown_rx.clone()));
+        let metrics_handle = cfg.server.metrics_listen.map(|addr| {
+            spawn_metrics_server(
+                addr,
+                Arc::clone(&metrics),
+                Some(Arc::clone(&state)),
+                shutdown_rx.clone(),
+            )
+        });
 
         shutdown::wait_for_shutdown_signal().await;
         info!("shutdown signal received, draining all worker threads");
